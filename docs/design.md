@@ -1,8 +1,8 @@
-# InkBook (`inkbook`) 系统设计与格式规范 v1.0（草案 r2）
+# InkBook (`inkbook`) 系统设计与格式规范 v1.0（草案 r3 / 冻结候选）
 
 > **项目定位**：面向 **MCU / 墨水屏（E-Ink）阅读器** 的纯 C11 开源电子书技术栈，包含零依赖二进制格式库（`libikb`）、零依赖横排阅读排版与软光栅引擎（`libreader`）、默认参考阅读器（`ikb-render` CLI 与 SDL2 桌面仿真阅读器 `ikb-reader`）以及纯 C 转换/打包工具链。
 
-> **修订说明**：r2 依据 [design-review.md](design-review.md) 全面修订，变更摘要与待决问题见 [§12](#12-修订记录与待决问题)。
+> **修订说明**：r3 依据 [design-r2-review.md](design-r2-review.md) 完成二轮修订，并将特定在线服务集成细节拆出至 [integration-weread.md](integration-weread.md)，保持主规范通用中立。变更摘要与待决问题见 [§12](#12-修订记录与待决问题)。
 
 ---
 
@@ -20,10 +20,10 @@
 
 现有电子书格式在资源受限的墨水屏 MCU（如 ESP32-S3 / ESP32-S31 + SD 卡 FatFS）上存在典型痛点：
 
-1. **EPUB / `.wrc` 解析重**：每次开章都要扫 ZIP Central Directory、跑 XHTML 词法清洗、重建标题/脚注/插图结构。
+1. **EPUB / 打包 XHTML 容器解析重**：每次开章都要扫 ZIP Central Directory、跑 XHTML 词法清洗、重建标题/脚注/插图结构。
 2. **彩色 JPEG/PNG 现场解码耗电耗内存**：开章时为了获知图片宽高做排版或一次性预解码，需要反复打开文件、软件跑 IDCT/inflate、缩放并转灰度，造成数百毫秒到数秒卡顿与数 MB PSRAM 峰值。
-3. **纯文本快照（如 `.wrt`）丢失语义**：虽能单次顺序读秒开，但完全丢弃标题层级、脚注、引用、代码块、行内小图与插图。
-4. **整书与单章缓存割裂**：在线阅读（如微信读书）需要按章流式缓存、断点续传、边读边下；本地传书与归档需要单文件整书容器。缺乏一种**底层同构、可零转码互转**的统一格式。
+3. **纯文本快照丢失语义**：虽能单次顺序读秒开，但完全丢弃标题层级、脚注、引用、代码块、行内小图与插图。
+4. **整书与单章缓存割裂**：在线阅读客户端需要按章流式缓存、断点续传、边读边下；本地传书与归档需要单文件整书容器。缺乏一种**底层同构、可零转码互转**的统一格式。
 5. **排版与渲染难以跨端复用**：嵌入式固件直接调试断行、避头尾、图文混排与抖动效率低，缺乏能在 macOS/Linux 上与墨水屏像素级一致运行的纯 C 核心阅读引擎。
 
 ### 1.2 核心设计目标
@@ -45,7 +45,7 @@
 - **不将整页预渲染位图作为主格式**：字号/行距/边距可变，页位图由阅读端在 RAM 中按需缓存当前页与相邻页。
 - **不将排版缓存写入 `.ikb`/`.ikc`**：保持书籍文件不可变与设备无关；若宿主需要冷启动分页缓存或字宽表缓存，应由宿主/应用层放在独立易失缓存目录（如 `cache/layout/<book>.wrl` 或 `cache/font_adv/`）。
 - **不做跨章共享图片池**：保证每个 `IKC1` 彻底自包含，维持 `.ikc ↔ .ikb` 零转码互转的简洁性。
-- **不内建 DRM/加密**：加密传输或授权原始包（如微信读书 `.wrz`）由上层协议库处理，解密后展开为明文 `.ikc`/`.ikb`。
+- **不内建 DRM/加密**：加密传输或受保护的原始章节包由上层协议库处理，解密后展开为明文 `.ikc`/`.ikb`。
 - **v1 `libreader` 不含竖排排版**：`IKB1` Header 保留 `VERTICAL_RTL` 标志位，v1 读端按横排降级显示，竖排留待 v2。
 - **v1 不支持列表、表格、内部链接、着重号、ruby 注音**：相应 `kind` 编号已预留（§4.3），v1 写端不得产出。
 - **不做复杂文字整形**：v1 按码点逐字测宽，不支持 kerning、连字、组合字符叠加定位与 emoji ZWJ 序列。
@@ -68,7 +68,7 @@ flowchart TB
         TOOLS["tools/: ikb-inspect / ikb-merge / txt2ikb / epub2ikb"]
         APPS["apps/reader/: ikb-render (无头 PNG/PGM) + ikb-reader (SDL2 桌面仿真器)"]
     end
-    subgraph HOST["外部嵌入式宿主 (例如 weread-firmware / ESP32-S31)"]
+    subgraph HOST["外部嵌入式宿主 (例如 ESP32-S3 / ESP32-S31 固件)"]
         ESP["ESP-IDF 组件引入 libs/ikb (+ 可选 libs/reader)，接入 FatFS / PSRAM / EPD 驱动 / JPEG 解码器"]
     end
 
@@ -88,18 +88,20 @@ inkbook/
 ├── idf_component.yml             # ESP-IDF 组件清单 (esp32s3, esp32s31)
 ├── docs/
 │   ├── design.md                 # 本文档：完整设计、格式规范与 API 契约
-│   └── design-review.md          # r1 设计评审意见与处理记录
+│   ├── design-review.md          # r1 → r2 设计评审意见与处理记录
+│   ├── design-r2-review.md       # r2 → r3 设计评审意见与处理记录
+│   └── integration-weread.md     # 外部在线阅读客户端集成参考（WeRead / ESP32-S31 固件）
 │
 ├── libs/
 │   ├── ikb/                      # 【层 1】纯 C11 零依赖格式库 (libikb)
 │   │   ├── include/ikb/
 │   │   │   ├── ikb_types.h       # 错误码、枚举、公开结构体、ikb_io_t / ikb_alloc_t / ikb_limits_t
-│   │   │   ├── ikb_codec.h       # CRC-32、PackBits、LZ4_RAW、I1/I2/I4/L8 打包解包与抖动
+│   │   │   ├── ikb_codec.h       # CRC-32（含 combine）、PackBits、LZ4_RAW、I1/I2/I4/L8 打包解包与抖动
 │   │   │   ├── ikb_chapter.h     # IKC1 读写接口（独立 .ikc 与 .ikb 切片共用）与视图访问函数
-│   │   │   └── ikb_book.h        # IKB1 读写接口与 .ikc -> .ikb 零转码流式合并器
+│   │   │   └── ikb_book.h        # IKB1 读写接口、封面解码、索引校验与 .ikc -> .ikb 零转码合并器
 │   │   ├── src/
 │   │   │   ├── ikb_internal.h    # 小端显式读写、64-bit 防溢出校验、对齐宏
-│   │   │   ├── ikb_crc32.c       # 16 项 nibble 查表 IEEE CRC-32
+│   │   │   ├── ikb_crc32.c       # 16 项 nibble 查表 IEEE CRC-32 + GF(2) crc32_combine
 │   │   │   ├── ikb_packbits.c    # PackBits RLE 编解码（按行独立）
 │   │   │   ├── ikb_lz4.c         # 纯 C11 LZ4 Raw Block 编解码
 │   │   │   ├── ikb_pixel.c       # I1/I2/I4/L8 打包/扩展、4x4 Bayer & Floyd-Steinberg 抖动、box 缩放
@@ -122,7 +124,7 @@ inkbook/
 │           ├── rd_utf8.c         # 严格 UTF-8 标量解码与 UTF-8 <-> UTF-16 偏移换算
 │           ├── rd_linebreak.c    # CJK 禁则表（避头/避尾/不可分割）+ 西文断词（UAX #14 子集）
 │           ├── rd_layout.c       # 横排图文混排分页器 + 标题孤行保护 + 锚点二分定位
-│           ├── rd_shape.c        # 行内字形定位：排版、光栅、回调三方共用的唯一实现
+│           ├── rd_shape.c        # 行内字形与行内图定位：排版、光栅、回调三方共用的唯一实现
 │           ├── rd_raster.c       # 软件光栅化器（A8/I1 字模合成、装饰线、插图缩放贴图）
 │           ├── rd_source_ikb.c   # 基于 libikb 的默认 .ikb / 单 .ikc 数据源
 │           └── rd_session.c      # 阅读状态机与单章图片 LRU 缓存
@@ -182,10 +184,10 @@ inkbook/
 | 字节序 | 全格式**小端（Little-Endian）**；C 代码必须通过显式移位读写，禁止依赖未对齐强转或主机字节序 |
 | 文本编码 | **UTF-8（无 BOM）**；必须是合法的 Unicode 标量序列（禁止代理区码点、超长编码与截断序列） |
 | 控制字符 | 正文中允许的 C0 控制字符仅有 `0x0A`（段落边界）；`0x09` 仅允许出现在 `CODE_BLOCK` Span 覆盖范围内；禁止 `0x00`、`0x0D` 及其它 C0/C1 控制字符 |
-| 特殊码点 | `U+2028` = 段内软换行；`U+FFFC` = 插图占位符。完整正文模型见 §4.5 |
+| 特殊码点 | `U+2028` = 段内软换行；`U+FFFC` = 插图占位符；`U+00AD` = 西文软连字符。完整正文模型见 §4.5 |
 | 对齐与填充 | 所有结构表、段偏移及图像 Blob 按 **4 字节对齐**（`IKB1` 头内所有 `u64` 按 **8 字节对齐**）；**所有对齐填充字节必须为 `0x00`** |
 | 确定性 | 在**相同输入、相同工具版本、相同参数**下，写端必须产出逐字节一致的文件（时间戳规则见 §5.3） |
-| 校验算法 | **IEEE 802.3 CRC-32**（多项式 `0xEDB88320`，初始值 `0xFFFFFFFF`，结果按位取反），采用 16 项 nibble 表实现（64 B 静态常量表，零 zlib 依赖） |
+| 校验算法 | **IEEE 802.3 CRC-32**（多项式 `0xEDB88320`，初始值 `0xFFFFFFFF`，结果按位取反），采用 16 项 nibble 表实现（64 B 静态常量表，零 zlib 依赖），并附带纯 C 的 `ikb_crc32_combine()` 支持两段 CRC 合并 |
 
 ### 3.2 `PackBits` 字节 RLE 编解码（`IKB_CODEC_PACKBITS = 1`）
 
@@ -234,15 +236,15 @@ inkbook/
 | `2` | `IKB_PIX_I2` | 2 bpp | `(w + 3) / 4` | `bits[7:6]` 最左；`v * 85` | 4 阶灰度、高压缩简图 |
 | `3` | `IKB_PIX_I4` | **4 bpp** | `(w + 1) / 2` | **高 4 位 = 偶数列 `x`，低 4 位 = 奇数列 `x+1`；`(v << 4) \| v`（即 `v * 17`）** | **默认首选**：对应主流 E-Ink 面板 GC16 16 阶灰阶，体积较 `L8` 减半 |
 | `4` | `IKB_PIX_L8` | 8 bpp | `w` | 1 字节/像素（`0x00..0xFF`） | 需由固件自行执行面板定制抖动 |
-| `16` | `IKB_PIX_JPEG` | — | `0` | 原始 JPEG 字节直通（`codec` 必须为 `RAW`）；需宿主注入解码器（§8.4） | MCU 离线展开 `.wrz` 直通 / 彩图归档 |
+| `16` | `IKB_PIX_JPEG` | — | `0` | 原始 JPEG 字节直通（`codec` 必须为 `RAW`）；需宿主注入解码器（§8.4） | MCU 在线包直通 / 彩图归档 |
 | `17` | `IKB_PIX_PNG` | — | `0` | 原始 PNG 字节直通（`codec` 必须为 `RAW`）；需宿主注入解码器（§8.4） | MCU 直通 / 无损原图 |
 
 **编码策略建议**：
 - **PC 端 `epub2ikb`（常规插图/照片）**：下采样至 `--image-width`（默认最大宽 `640 px`）→ 转 BT.601 亮度 `L8` → **默认不抖动**，按最近灰阶量化至 `I4`（16 阶在墨水屏上色带不明显）→ 比较 `LZ4_RAW` / `PACKBITS` / `RAW` 取最小者写入。
   - 只有当用户显式把 `--image-width` 设为目标设备的正文宽度（如 684 px 视口减去左右边距后的 `612 px`），并选择 `--dither bayer|fs` 时，才执行 4×4 Bayer 或 Floyd-Steinberg 抖动并置 `DITHERED` 标志。
   - 写端应当只在“编码尺寸即预期绘制尺寸”时设置 `DITHERED`；读端对需要缩放的 `DITHERED` 图的处理见 §8.4。
-- **PC 端 `epub2ikb`（图表/公式/行内小图 `s-pic`）**：`I4` 或 `I1` + `min(LZ4_RAW, PACKBITS, RAW)`，保持笔画锐利，无 JPEG 蚊式噪点。
-- **MCU 端离线展开（如 WeRead `.wrz → .ikc`）**：直接 `JPEG`/`PNG`（`RAW`）直通落盘，同时从 JPEG SOF 段或 PNG IHDR 段探测尺寸，写入 `enc_w`/`enc_h`/`orig_w`/`orig_h`，并写入独立的 `data_offset`/`data_crc32`。开章仍然零读图，但**首次显示含图页时需要板端解码 JPEG/PNG**，代价与缓解办法见 §10.2。
+- **PC 端 `epub2ikb`（图表/公式/行内小图）**：`I4` 或 `I1` + `min(LZ4_RAW, PACKBITS, RAW)`，保持笔画锐利，无 JPEG 蚊式噪点。
+- **MCU 端离线展开在线源**：直接 `JPEG`/`PNG`（`RAW`）直通落盘，同时从 JPEG SOF 段或 PNG IHDR 段探测尺寸，写入 `enc_w`/`enc_h`/`orig_w`/`orig_h`，并写入独立的 `data_offset`/`data_crc32`。开章仍然零读图，**首次显示含图页时经宿主注入的解码器（§8.4）解码**。
 
 ---
 
@@ -282,7 +284,7 @@ Offset (relative to IKC1 start = 0)
 | Blob 排列 | 按 `Images[]` 下标顺序紧密排列：第一个有数据的 Blob 起于 `meta_text_size`，后续每个 Blob 起于 `align4(前一 Blob 的 data_offset + data_size)`；`data_size == 0` 的条目不占空间 |
 | `total_size` | `align4(最后一个 Blob 末尾)`；无 Blob 时等于 `meta_text_size` |
 
-写端必须产出上述规范布局。读端必须校验所有区段落在 `[0, total_size)` 内、互不重叠、偏移满足对齐要求；读端**可以**拒绝非规范布局（返回 `IKB_ERR_FORMAT`）。
+写端必须产出上述规范布局，且所有末尾填充字节必须为 `0x00`。读端必须校验所有区段落在 `[0, total_size)` 内、互不重叠、偏移满足对齐要求；读端**可以**拒绝非规范布局（返回 `IKB_ERR_FORMAT`）。
 
 ### 4.2 `IKC1` Header（固定 64 字节）
 
@@ -291,23 +293,25 @@ Offset (relative to IKC1 start = 0)
 | `0x00` | 4 | `char[4]` | `magic` | `"IKC1"`（`0x49 0x4B 0x43 0x31`） |
 | `0x04` | 2 | `u16` | `version` | 主版本 `1`；读端遇到不支持的版本必须返回 `IKB_ERR_UNSUPPORTED`（§6.2） |
 | `0x06` | 2 | `u16` | `flags` | **compat 位（未知位忽略）**：bit0 `HAS_IMAGES`；bit1 `HAS_FOOTNOTES`；bit2 `HAS_SPANS`；bit3 `PAGE_IMAGES`（整章为整页图/漫画，仅作提示，见 §8.3）；bit4 `TEXT_VERBATIM`（§4.5）；bit5..7 保留。**incompat 位**：bit8..15 保留，读端遇到不认识的置位必须返回 `IKB_ERR_UNSUPPORTED` |
-| `0x08` | 4 | `u32` | `chapter_uid` | 稳定章节 UID（WeRead `chapter_uid` 或本地顺序编号 `0..N-1`）；在同一本书内必须唯一 |
+| `0x08` | 4 | `u32` | `chapter_uid` | 稳定章节 UID（外部来源章节 ID 或本地顺序编号 `0..N-1`）；在同一本书内必须唯一 |
 | `0x0C` | 4 | `u32` | `total_size` | 整个 `IKC1` 块总字节数（4 字节对齐） |
 | `0x10` | 4 | `u32` | `meta_text_size` | 前半段 `[0 .. meta_text_size)` 字节长（4 字节对齐，`<= total_size`；无 Blob 时等于 `total_size`） |
 | `0x14` | 4 | `u32` | `text_offset` | `Text` 段相对偏移（规范取值见 §4.1） |
-| `0x18` | 4 | `u32` | `text_raw_size` | 解压后 UTF-8 正文字节数（纯图章允许为 `0`） |
+| `0x18` | 4 | `u32` | `text_raw_size` | 解压后 UTF-8 正文字节数；当 `image_count > 0` 时必须 `>= image_count * 3`（每张图在 `Text` 中占 1 个 3 字节 `U+FFFC`）；仅当 `image_count == 0` 时允许为 `0` |
 | `0x1C` | 4 | `u32` | `text_disk_size` | 磁盘存储的 `Text` 字节数（`RAW` 时等于 `text_raw_size`） |
 | `0x20` | 1 | `u8` | `text_codec` | 只允许 `0 = IKB_CODEC_RAW`（设备端 `.ikc` 默认）或 `2 = IKB_CODEC_LZ4_RAW`（PC 端默认）；正文禁止使用 `PACKBITS` |
 | `0x21` | 1 | `u8` | `reserved0` | 写 `0` |
 | `0x22` | 2 | `u16` | `footnote_count` | `Footnotes[]` 条数 |
 | `0x24` | 2 | `u16` | `image_count` | `Images[]` 条数 |
 | `0x26` | 2 | `u16` | `reserved1` | 写 `0` |
-| `0x28` | 4 | `u32` | `span_count` | `Spans[]` 条数（`u32`，避免诗集等密集样式章节溢出） |
+| `0x28` | 4 | `u32` | `span_count` | `Spans[]` 条数（`u32`，避免密集样式章节溢出） |
 | `0x2C` | 4 | `u32` | `str_pool_offset` | `StringPool` 相对偏移（规范取值见 §4.1） |
 | `0x30` | 4 | `u32` | `str_pool_size` | `StringPool` 有效字节数（不含末尾对齐填充） |
 | `0x34` | 4 | `u32` | `char_count_utf16` | 正文 UTF-16 码元总数（含插图占位符；可选，未计算写 `0`；用法见 §4.5） |
 | `0x38` | 4 | `u32` | `header_crc32` | `Header[0x00 .. 0x38)` 共 56 字节的 IEEE CRC-32 |
-| `0x3C` | 4 | `u32` | `meta_text_crc32` | `[0x40 .. meta_text_size)` 全段（含表、串池、磁盘上的正文及末尾 0 填充）的 IEEE CRC-32 |
+| `0x3C` | 4 | `u32` | `meta_text_crc32` | `[0x40 .. meta_text_size)` 全段（含表、串池、磁盘上的正文及末尾 0 填充）的 IEEE CRC-32；当 `meta_text_size == 0x40` 时为 `0x00000000` |
+
+**`flags` 一致性（必须）**：写端必须保证 `HAS_IMAGES == (image_count > 0)`、`HAS_FOOTNOTES == (footnote_count > 0)`、`HAS_SPANS == (span_count > 0)`；读端校验不一致时必须返回 `IKB_ERR_FORMAT`。
 
 > 注：`text_codec` 直接复用 §3 的 `ikb_codec_t` 枚举值（`0 = RAW`, `2 = LZ4_RAW`），避免两套编码编号混淆。保留字段的读端语义见 §6.2。
 
@@ -337,13 +341,12 @@ Offset (relative to IKC1 start = 0)
 | `kind` | 名称 | 类别 | `length` | `arg` 含义 |
 |---:|---|---|---|---|
 | `1` | `IKB_SPAN_HEADING` | 块级 | `> 0` | 标题层级 `1..6` |
-| `2` | — | — | — | **保留**（r1 草案曾用于软换行，现改为 `U+2028`）；写端禁止产出 |
-| `3` | `IKB_SPAN_QUOTE` | 块级 | `> 0` | 引用嵌套深度 `1..n` |
-| `4` | `IKB_SPAN_CODE_BLOCK` | 块级 | `> 0` | 代码块（保留缩进与空白、禁用两端对齐） |
-| `5` | `IKB_SPAN_ALIGN` | 块级 | `> 0` | `0=默认, 1=左对齐, 2=居中, 3=右对齐` |
-| `6` | `IKB_SPAN_HR` | 块级 | `0` | 水平分隔线 |
-| `7` | `IKB_SPAN_LIST_ITEM` | 块级 | — | **预留 v2**，v1 写端禁止产出 |
-| `8` | `IKB_SPAN_TABLE` | 块级 | — | **预留 v2**，v1 写端禁止产出 |
+| `2` | `IKB_SPAN_QUOTE` | 块级 | `> 0` | 引用嵌套深度 `1..n` |
+| `3` | `IKB_SPAN_CODE_BLOCK` | 块级 | `> 0` | 代码块（保留缩进与空白、禁用两端对齐） |
+| `4` | `IKB_SPAN_ALIGN` | 块级 | `> 0` | `0=默认, 1=左对齐, 2=居中, 3=右对齐` |
+| `5` | `IKB_SPAN_HR` | 块级 | `0` | 水平分隔线 |
+| `6` | `IKB_SPAN_LIST_ITEM` | 块级 | — | **预留 v2**，v1 写端禁止产出 |
+| `7` | `IKB_SPAN_TABLE` | 块级 | — | **预留 v2**，v1 写端禁止产出 |
 | `16` | `IKB_SPAN_BOLD` | 行内 | `> 0` | 加粗 |
 | `17` | `IKB_SPAN_ITALIC` | 行内 | `> 0` | 斜体 / 强调 |
 | `18` | `IKB_SPAN_UNDERLINE` | 行内 | `> 0` | 下划线 |
@@ -356,12 +359,12 @@ Offset (relative to IKC1 start = 0)
 | `25` | `IKB_SPAN_RUBY` | 行内 | — | **预留 v2**（注音） |
 
 **Span 语义规则（必须）**：
-1. **块级 Span（1、3、4、5）**必须对齐段落边界：起点为 `0` 或满足 `Text[o-1] == '\n'`；终点 `e = o + length` 满足 `e == text_raw_size` 或 `Text[e] == '\n'`。可以覆盖多个连续段落；`length` 不包含末尾的 `\n`。
-2. `HEADING` 与 `CODE_BLOCK` 彼此之间、各自之间都不得重叠。
-3. `QUOTE` 可以嵌套：内层必须被外层完全包含，且内层 `arg` = 外层 `arg + 1`；最外层 `arg = 1`。`HEADING`、`CODE_BLOCK` 可以位于 `QUOTE` 内。
+1. **块级 Span（`1..4`）**必须对齐段落边界：起点为 `0` 或满足 `Text[o-1] == '\n'`；终点 `e = o + length` 满足 `e == text_raw_size` 或 `Text[e] == '\n'`。可以覆盖多个连续段落；`length` 不包含末尾的 `\n`。
+2. `HEADING` 与 `CODE_BLOCK` 彼此之间、各自之间都不得重叠，且**不得覆盖块级插图段落**（行内小图可出现在 `HEADING` 内）。
+3. `QUOTE` 可以嵌套：内层必须被外层完全包含，且内层 `arg` = 外层 `arg + 1`；最外层 `arg = 1`。`HEADING`、`CODE_BLOCK` 和块级插图段落可以位于 `QUOTE` 内。
 4. `ALIGN` 可以与任何块级 Span 叠加；同一段落上有多个 `ALIGN` 时，以最内层（`length` 最小者）为准。
-5. **`HR`** 的 `length = 0`，`text_offset` 必须指向一个**空段落**的段首：即 `o == 0` 或 `Text[o-1] == '\n'`，并且 `o == text_raw_size` 或 `Text[o] == '\n'`。该空段落渲染为分隔线，而非空行。
-6. **行内 Span（16..）**不得包含 `\n`（可以包含 `U+2028`）；彼此可以任意重叠，样式按位或叠加。
+5. **`HR`** 的 `length = 0`，`text_offset` 必须指向一个**空段落**的段首：即 `(o == 0 && (text_raw_size == 0 || Text[0] == '\n'))` 或 `(o > 0 && Text[o-1] == '\n' && o < text_raw_size && Text[o] == '\n')`。该空段落渲染为分隔线，而非空行。转换器应当忽略章节末尾的装饰性 `<hr/>`（配合 §4.5 规则 1）。
+6. **行内 Span（`16..`）**不得包含 `\n`（可以包含 `U+2028`）；彼此可以任意重叠，样式按位或叠加。
 
 #### (2) `Footnotes[]`（12 字节/条，按 `text_offset ASC` 排序）
 
@@ -391,7 +394,7 @@ Offset (relative to IKC1 start = 0)
 | `0x0F` | 1 | `u8` | `codec` | 见 §3.2–§3.3；`JPEG`/`PNG` 必须为 `RAW` |
 | `0x10` | 2 | `u16` | `flags` | bit0 `IS_INLINE`（行内小图）；bit1 `DITHERED`（已按绘制尺寸抖动）；bit2 `FULL_PAGE`（满屏铺满，整页图的唯一决定字段）；bit3 `TRANSPARENT_WHITE`（透明底已合白）；bit4..15 保留写 `0` |
 | `0x12` | 2 | `u16` | `alt_len` | `alt` 在 `StringPool` 中长度（`0` 为无） |
-| `0x14` | 4 | `u32` | `alt_offset` | `alt` 在 `StringPool` 中相对偏移 |
+| `0x14` | 4 | `u32` | `alt_offset` | `alt` 在 `StringPool` 中相对偏移（`alt_len == 0` 时写 `0`） |
 | `0x18` | 4 | `u32` | `data_offset` | Blob 相对 `IKC1` 起点偏移（4B 对齐，`>= meta_text_size`，规范取值见 §4.1）；无数据写 `0` |
 | `0x1C` | 4 | `u32` | `data_size` | Blob 磁盘有效字节数（不含末尾对齐填充） |
 | `0x20` | 4 | `u32` | `raw_size` | 解压后字节数（原生像素必须等于 `stride * enc_h`；`JPEG`/`PNG` 等于 `data_size`） |
@@ -399,8 +402,8 @@ Offset (relative to IKC1 start = 0)
 
 **插图规则（必须）**：
 1. 每个 `Images[]` 条目在 `Text` 中对应**恰好一个** `U+FFFC`（字节 `EF BF BC`），`text_offset` 指向其首字节。因此 `text_offset` 严格递增。
-2. **块级图**（`IS_INLINE = 0`）的 `U+FFFC` 必须单独成段（前为段首、后为段尾）；**行内图**的 `U+FFFC` 与文字同处一段。
-3. `pixel_fmt == NONE` 时 `data_offset = data_size = raw_size = data_crc32 = 0`；若 `orig_w/orig_h` 非 0，读端可以用它绘制占位框。
+2. **块级图**（`IS_INLINE = 0`）的 `U+FFFC` 必须单独成段（前为段首、后为段尾）；**行内图**（`IS_INLINE = 1`）的 `U+FFFC` 与文字同处一段，同一段内可包含多张行内图。
+3. `pixel_fmt == NONE` 时 `enc_w = enc_h = stride = data_offset = data_size = raw_size = data_crc32 = 0`；若 `orig_w/orig_h` 非 0，读端可以用它绘制占位框。
 4. 排版只使用 `enc_w/enc_h` 计算尺寸与宽高比，因此开章阶段永远不需要读取 Blob。
 
 ### 4.4 单章体量上限三层策略
@@ -411,18 +414,18 @@ Offset (relative to IKC1 start = 0)
 
 ### 4.5 正文文本模型（`Text`）
 
-1. **段落**：`Text` 是由单个 `\n`（`0x0A`）分隔的段落序列。`Text` **不得以 `\n` 结尾**（最后一段之后不写换行）。
+1. **段落**：`Text` 是由单个 `\n`（`0x0A`）分隔的段落序列。`Text` **不得以 `\n` 结尾**（最后一段之后不写换行，章末不留空段落）。
 2. **空段落**：连续的 `\n\n` 之间是一个空段落，渲染为一个 `line_height` 高的空白（被 `HR` 标记的空段落除外）。写端从 TXT 转换时，用空行分隔的普通段落必须折叠为单个 `\n`，只保留有意义的空行（如场景分隔）。
 3. **软换行**：`U+2028 LINE SEPARATOR` 表示段内软换行（`<br/>`）。它在 UTF-16 中与 `\n` 等长（1 个码元）。
 4. **插图占位符**：`U+FFFC` 仅用作插图占位符（§4.3 (3)）。写端必须清除源文本中原有的 `U+FFFC`；读端遇到没有对应 `Images[]` 条目的 `U+FFFC` 时渲染为空。
 5. **制表符**：`U+0009` 只能出现在 `CODE_BLOCK` 内，读端将其展开到下一个制表位（制表位宽 = 4 × 空格宽度）。
-6. **规范化**：未置 `TEXT_VERBATIM` 时，写端应当做规范化：剥离零宽格式字符（`U+200B`、`U+FEFF` 等，保留 `U+200D`）、统一空白、校验标量合法性。
-7. **`TEXT_VERBATIM`（IKC1 `flags` bit4）**：置位时，`Text` 必须与源文本逐字符一致，只允许两种改动：
+6. **规范化**：未置 `TEXT_VERBATIM` 时，写端应当做规范化：剥离无显示意义的零宽格式字符（如 `U+200B`、`U+FEFF`），**必须保留 `U+00AD`（软连字符）、`U+2028`（软换行）和 `U+200D`（ZWJ）**，统一非常规空白并校验标量合法性。
+7. **`TEXT_VERBATIM`（IKC1 `flags` bit4）**：置位时，写端在满足 §3.1 控制字符约束（`\r\n → \n`、独立 `\r → \n`、代码块外 `\t → 空格`、移除其余非法 C0/C1）的前提下，保留源文本的其余全部字符不做折叠或剥离，只允许两处结构映射：
    - 在插图位置插入 `U+FFFC`；
    - 把源文本中表示软换行的换行符映射为 `U+2028`（UTF-16 长度不变）。
 
-   从需要与云端同步进度的来源（如 WeRead `.wrz`）转换时，写端必须置位此标志。
-8. **偏移换算**：格式内所有偏移都是解压后 `Text` 的 UTF-8 字节偏移。`char_count_utf16` 统计全部 UTF-16 码元，包括占位符。在 `TEXT_VERBATIM` 下，本地位置 `p` 与外部 UTF-16 进度的换算为：
+   从需要与外部云端同步 UTF-16 字符进度的在线源转换时，写端应当置位此标志。
+8. **偏移换算**：格式内所有偏移都是解压后 `Text` 的 UTF-8 字节偏移。`char_count_utf16` 统计全部 UTF-16 码元，包括占位符。在 `TEXT_VERBATIM` 下，本地位置 `p` 与外部不含插图占位符的 UTF-16 进度的参考换算为：
 
    $$\text{ext\_utf16}(p) = \text{utf16}(p) - \left|\{\, i : \text{Images}[i].\text{text\_offset} < p \,\}\right|$$
 
@@ -446,14 +449,14 @@ Offset (absolute file offset)
 | TOC Entries (toc_count × 16 B) + TOC StringPool -> toc_crc32          |
 +-----------------------------------------------------------------------+ index_offset (4B aligned)
 | Chapter Index (chapter_count × 32 B) -> index_crc32                   |
-+-----------------------------------------------------------------------+ 第一个已嵌入章节的 offset (4B aligned)
++-----------------------------------------------------------------------+ 第一个非缺章的 offset (4B aligned)
 | Embedded IKC1 #0 (与独立 .ikc 逐字节等价, 4B 对齐)                     |
 | Embedded IKC1 #1 (与独立 .ikc 逐字节等价, 4B 对齐)                     |
 | ...                                                                   |
 +-----------------------------------------------------------------------+ file_size
 ```
 
-> 注：各区段只要求 4 字节对齐，因此 Metadata、Chapter Index 等区段内部的 `u64` 字段**不保证** 8 字节对齐。读端必须按字节显式解码（§3.1），禁止指针强转。各区段之间不得重叠；嵌入章节按 Chapter Index 顺序排列，偏移严格递增。
+> 注：各区段只要求 4 字节对齐，因此 Metadata、Chapter Index 等区段内部的 `u64` 字段**不保证** 8 字节对齐。读端必须按字节显式解码（§3.1），禁止指针强转。所有非空区段之间不得重叠；**非缺章**嵌入章节按 Chapter Index 顺序排列，偏移严格递增且互不重叠。
 
 ### 5.2 `IKB1` Header（固定 96 字节，全字段自然对齐）
 
@@ -465,20 +468,26 @@ Offset (absolute file offset)
 | `0x08` | 4 | `u32` | `chapter_count` | 章节数（`>= 1`，含缺章占位） |
 | `0x0C` | 4 | `u32` | `toc_count` | 目录条目数（无目录写 `0`） |
 | `0x10` | 8 | `u64` | `file_size` | 完整 `.ikb` 预期总字节数（打开时校验防截断） |
-| `0x18` | 8 | `u64` | `meta_offset` | Metadata 区绝对偏移 |
-| `0x20` | 4 | `u32` | `meta_size` | Metadata 区字节长 |
-| `0x24` | 4 | `u32` | `meta_crc32` | Metadata 区 CRC-32 |
+| `0x18` | 8 | `u64` | `meta_offset` | Metadata 区绝对偏移（`meta_size == 0` 时写 `0`） |
+| `0x20` | 4 | `u32` | `meta_size` | Metadata 区有效字节长（不含末尾对齐填充） |
+| `0x24` | 4 | `u32` | `meta_crc32` | `[meta_offset, meta_offset + meta_size)` 的 CRC-32（`meta_size == 0` 时写 `0`） |
 | `0x28` | 8 | `u64` | `cover_offset` | Cover 区绝对偏移（无封面写 `0`） |
-| `0x30` | 4 | `u32` | `cover_size` | Cover 区字节长（`16 + 载荷长度`，不含末尾对齐填充；无封面写 `0`） |
-| `0x34` | 4 | `u32` | `cover_crc32` | `[cover_offset, cover_offset + cover_size)` 的 CRC-32 |
+| `0x30` | 4 | `u32` | `cover_size` | Cover 区有效字节长（`16 + 载荷长度`，不含末尾对齐填充；无封面写 `0`） |
+| `0x34` | 4 | `u32` | `cover_crc32` | `[cover_offset, cover_offset + cover_size)` 的 CRC-32（无封面写 `0`） |
 | `0x38` | 8 | `u64` | `toc_offset` | TOC 区绝对偏移（`toc_count == 0` 写 `0`） |
-| `0x40` | 4 | `u32` | `toc_size` | TOC 区总字节长（条目 + TOC 串池，不含末尾填充） |
-| `0x44` | 4 | `u32` | `toc_crc32` | TOC 区 CRC-32 |
+| `0x40` | 4 | `u32` | `toc_size` | TOC 区有效字节长（条目 + TOC 串池，不含末尾对齐填充；无目录写 `0`） |
+| `0x44` | 4 | `u32` | `toc_crc32` | `[toc_offset, toc_offset + toc_size)` 的 CRC-32（无目录写 `0`） |
 | `0x48` | 8 | `u64` | `index_offset` | Chapter Index 区绝对偏移 |
 | `0x50` | 4 | `u32` | `index_size` | 必须等于 `chapter_count * 32` |
 | `0x54` | 4 | `u32` | `index_crc32` | Chapter Index 区 CRC-32 |
 | `0x58` | 4 | `u32` | `reserved` | 写 `0` |
 | `0x5C` | 4 | `u32` | `header_crc32` | `Header[0x00 .. 0x5C)` 共 92 字节的 IEEE CRC-32 |
+
+**`flags` 与空区段一致性（必须）**：
+- `HAS_COVER` 必须等于 `(cover_offset != 0)`，且 `cover_offset != 0` 时 `cover_size >= 16`；`cover_offset == 0` 时 `cover_size = cover_crc32 = 0`。
+- `HAS_TOC` 必须等于 `(toc_count > 0)`，且 `toc_count > 0` 时 `toc_offset >= 96 && toc_size >= toc_count * 16`；`toc_count == 0` 时 `toc_offset = toc_size = toc_crc32 = 0`。
+- `HAS_MISSING_CHAPTERS` 必须等于「Chapter Index 中存在至少一个缺章占位条目」。
+- 读端校验上述条件不一致时，必须返回 `IKB_ERR_FORMAT`。
 
 ### 5.3 Metadata 区（零 JSON 依赖的二进制 TLV）
 
@@ -489,7 +498,7 @@ Offset (absolute file offset)
 | `0x0001` | `IKB_META_TITLE` | UTF-8 书名 | 单值 |
 | `0x0002` | `IKB_META_AUTHOR` | UTF-8 作者 | **可重复**（多作者，按出现顺序） |
 | `0x0003` | `IKB_META_LANG` | BCP-47 语言码（如 `zh-CN`、`en`） | 单值 |
-| `0x0004` | `IKB_META_BOOK_ID` | 稳定书籍 ID（如 WeRead `bookId` 或 UUID） | 单值 |
+| `0x0004` | `IKB_META_BOOK_ID` | 稳定书籍 ID（如 UUID 或外部书库 ID） | 单值 |
 | `0x0005` | `IKB_META_PUBLISHER` | 出版社 | 单值 |
 | `0x0006` | `IKB_META_ISBN` | ISBN 字符串 | 单值 |
 | `0x0007` | `IKB_META_SERIES` | 丛书 / 系列名 | 单值 |
@@ -515,20 +524,26 @@ Offset (absolute file offset)
 | `0x0B` | 1 | `u8` | `codec` | 同 §3.2–§3.3 |
 | `0x0C` | 2 | `u16` | `flags` | 同 `Images[].flags`，仅 `DITHERED`、`TRANSPARENT_WHITE` 有意义 |
 | `0x0E` | 2 | `u16` | `reserved` | `0` |
-| `0x10` | `cover_size - 16` | `u8[]` | `data` | 图像载荷；原生像素格式的解压后长度为 `stride * enc_h` |
+| `0x10` | `cover_size - 16` | `u8[]` | `data` | 图像载荷 |
+
+**Cover 校验规则（必须）**：
+- `cover_size > 16`；`enc_w > 0 && enc_h > 0`；`pixel_fmt != IKB_PIX_NONE`。
+- 当 `pixel_fmt ∈ {I1, I2, I4, L8}`：`stride` 必须等于 `(enc_w * bpp + 7) / 8`，`raw_size = (uint64_t)stride * enc_h` 不得溢出且须 `<= limits->max_image_raw_bytes`；当 `codec == RAW` 时必须满足 `cover_size - 16 == raw_size`。
+- 当 `pixel_fmt ∈ {JPEG, PNG}`：`stride` 必须为 `0`，`codec` 必须为 `RAW`。
 
 ### 5.5 TOC 多级目录区（16 B/条 + TOC StringPool）
 
 | 偏移 | 长度 | 类型 | 字段 | 说明 |
 |---:|---:|---|---|---|
 | `0x00` | 4 | `u32` | `chapter_index` | 0-based 章节下标（`< chapter_count`；可以指向缺章，UI 置灰） |
-| `0x04` | 4 | `u32` | `text_offset` | 目标章内 UTF-8 锚点偏移（章首为 `0`；必须落在码点边界且 `<= text_raw_size`） |
+| `0x04` | 4 | `u32` | `text_offset` | 目标章内 UTF-8 锚点偏移（章首为 `0`；指向非缺章时须落于码点边界且 `<= text_raw_size`；**指向缺章时必须为 `0`**） |
 | `0x08` | 4 | `u32` | `title_offset` | 相对 TOC StringPool（起于 `toc_offset + toc_count * 16`）的字节偏移 |
 | `0x0C` | 2 | `u16` | `title_len` | 标题 UTF-8 字节长 |
-| `0x0E` | 1 | `u8` | `level` | 目录层级（`0` = 顶层卷/章，`1` = 二级节，以此类推）；相邻条目层级每次最多加深 1 |
+| `0x0E` | 1 | `u8` | `level` | 目录层级（`0` = 顶层卷/章，`1` = 二级节，以此类推） |
 | `0x0F` | 1 | `u8` | `flags` | 保留，写 `0` |
 
-TOC 条目必须按阅读顺序排列。
+- TOC 条目必须按阅读顺序排列。
+- 写端**应当**规范化 `level`（首条为 `0`，相邻条目每次最多加深 1）；读端**不应**仅因层级跳级拒绝整书。
 
 ### 5.6 Chapter Index（固定 32 B/条）
 
@@ -543,8 +558,10 @@ TOC 条目必须按阅读顺序排列。
 | `0x1A` | 2 | `u16` | `flags` | 镜像 `IKC1.flags`；缺章写 `0` |
 | `0x1C` | 4 | `u32` | `meta_text_crc32` | 镜像 `IKC1.meta_text_crc32`；缺章写 `0` |
 
-- **镜像一致性（必须）**：读端打开章节并校验 `IKC1.header_crc32` 后，必须逐项比对镜像字段（缺章占位除外）；不一致时返回 `IKB_ERR_FORMAT`。
-- **缺章占位**：`offset == 0 && size == 0` 的条目表示该章未下载或未购买，此时 Header 必须置 `HAS_MISSING_CHAPTERS`。对缺章调用 `ikb_open_chapter` 返回 `IKB_ERR_NOT_FOUND`。
+- **合法性约束（必须）**：每条记录必须二选一：
+  - **缺章占位**：`offset == 0 && size == 0`（且 `image_count = flags = meta_text_crc32 = 0`，Header 必须置 `HAS_MISSING_CHAPTERS`）；对缺章调用 `ikb_open_chapter` 返回 `IKB_ERR_NOT_FOUND`；
+  - **已嵌入章节**：`offset >= 96 && (offset & 3) == 0 && size >= 64 && (size & 3) == 0 && offset + size <= file_size`。禁止 `(offset == 0) ^ (size == 0)` 的半缺章状态。
+- **镜像一致性（必须）**：读端打开非缺章并校验 `IKC1.header_crc32` 后，必须逐项比对全部镜像字段；不一致时返回 `IKB_ERR_FORMAT`。
 
 ### 5.7 `.ikc` → `.ikb` 无损零转码流式合并流程
 
@@ -575,7 +592,7 @@ flowchart TD
 **强制安全校验清单**：
 - **先验头再分配**：所有缓冲区分配都必须在 `header_crc32`、版本与 incompat 标志、`ikb_limits_t` 校验通过之后执行。
 - **64-bit 防溢出范围判断**：全部区段检查统一使用 `offset <= limit && size <= limit - offset`；乘法（如 `count * 12`、`stride * enc_h`）必须先做溢出检查。
-- **规范布局与表项校验**：IKC1 各区段按 §4.1 校验；Span、脚注、插图、TOC 的偏移必须落在 `[0, text_raw_size]` 内，串池引用必须落在 `[0, str_pool_size)` 内。
+- **规范布局与表项校验**：IKC1 各区段按 §4.1 校验；Span、脚注、插图、TOC 的偏移必须落在 `[0, text_raw_size]` 内，串池引用必须落在 `[0, str_pool_size)` 内；标志位与计数按 §4.2 / §5.2 校验。
 - **镜像一致性**：按 §5.6 校验 Chapter Index 与 IKC1 头部。
 - **单图损坏容错**：单张图片的 `data_crc32` 校验或像素解码失败时，只返回该图的错误并渲染 `alt` 占位，不影响本章文本与其他插图。
 - **原子落盘**：所有写文件操作必须遵循 §6.3。
@@ -594,7 +611,7 @@ flowchart TD
 
 ### 6.3 原子发布流程
 
-所有写文件操作（转换器输出、合并器输出、设备端 `.wrz → .ikc` 展开、后台转码替换）必须保证掉电后不会出现半截文件或“新旧文件都不在”的状态：
+所有写文件操作（转换器输出、合并器输出、设备端按章展开、后台替换）必须保证掉电后不会出现半截文件或“新旧文件都不在”的状态：
 
 - **POSIX（桌面工具）**：写 `<name>.tmp` → `fflush` + `fsync(file)` → `rename(tmp, name)` → `fsync(所在目录)`。
 - **FatFS（设备端）**：`f_rename` 在目标已存在时失败，不能原子替换，因此采用 `.tmp` 与 `.bak` 双文件：
@@ -619,7 +636,7 @@ typedef enum {
     IKB_ERR_INVALID_ARG = -1,
     IKB_ERR_IO          = -2,
     IKB_ERR_NOMEM       = -3,
-    IKB_ERR_FORMAT      = -4,   /* 含：文件被截断（读到 EOF） */
+    IKB_ERR_FORMAT      = -4,   /* 含：文件被截断（读到 EOF）或约束不一致 */
     IKB_ERR_CRC         = -5,
     IKB_ERR_UNSUPPORTED = -6,   /* 含：不支持的版本 / incompat 标志 / 未注入解码器的 JPEG/PNG */
     IKB_ERR_NOT_FOUND   = -7,   /* 含：缺章占位 */
@@ -656,6 +673,9 @@ typedef struct {
 } ikb_limits_t;
 
 typedef enum { IKB_DITHER_NONE = 0, IKB_DITHER_BAYER4 = 1, IKB_DITHER_FS = 2 } ikb_dither_t;
+
+/* 供写端回调使用的顺序写槽：库内部自动维护写偏移与 CRC-32 */
+typedef ikb_err_t (*ikb_sink_fn)(void *sink, const void *buf, size_t n);
 ```
 
 ### 7.2 单章接口（`ikb_chapter.h`）
@@ -669,20 +689,22 @@ ikb_err_t ikc_open(ikc_reader_t *r, const ikb_io_t *io, const ikb_limits_t *limi
 
 /* 开章主力接口：读取并校验 [0x40 .. meta_text_size)，不碰图片区。
  * - RAW：分配 1 块 owner 缓冲（meta_text_size - 0x40 字节），一次 read_at，正文零拷贝；
- * - LZ4_RAW：owner 缓冲 = 结构表与串池 + text_raw_size；压缩正文读入 scratch 临时缓冲，
- *   CRC 跨两次读取增量计算；解压进 owner 尾部后立即释放 scratch。
- *   峰值 = owner + 压缩正文，稳态 = owner。
+ * - LZ4_RAW：owner 缓冲 = 结构表与串池 + text_raw_size；scratch 读入 [text_offset .. meta_text_size)
+ *   （含末尾 0..3 字节 0 填充，校验填充为 0x00 并与前半段增量计算 meta_text_crc32）；
+ *   解压进 owner 尾部后立即释放 scratch。若 scratch_alloc == NULL，自动回退使用 alloc。
  * owner 缓冲由调用方用同一个 alloc->free 释放。 */
 ikb_err_t ikc_load_meta_and_text(const ikc_reader_t *r, const ikb_alloc_t *alloc,
                                  const ikb_alloc_t *scratch_alloc,
                                  void **out_owner_buf, ikc_chapter_view_t *out_view);
 
 /* 视图只保存指向磁盘小端字节的指针和条数；表项必须通过以下访问函数显式解码，
- * 禁止对缓冲做结构体强转（避免未对齐访问与字节序依赖）。 */
+ * 禁止对缓冲做结构体强转（避免未对齐访问与字节序依赖）。
+ * 注：out_text 与 out_alt 均指向 StringPool 内部切片，**不以 '\0' 结尾**，须按 str_len/alt_len 读取。 */
 ikb_err_t ikc_view_span(const ikc_chapter_view_t *v, uint32_t i, ikb_span_t *out);
 ikb_err_t ikc_view_footnote(const ikc_chapter_view_t *v, uint32_t i,
                             ikb_footnote_t *out, const char **out_text);
-ikb_err_t ikc_view_image(const ikc_chapter_view_t *v, uint32_t i, ikb_image_info_t *out);
+ikb_err_t ikc_view_image(const ikc_chapter_view_t *v, uint32_t i,
+                         ikb_image_info_t *out, const char **out_alt);
 
 /* 懒加载单张图：校验 data_crc32 后取原始 Blob（任何 pixel_fmt 均可） */
 ikb_err_t ikc_read_image_blob(const ikc_reader_t *r, const ikb_image_info_t *img,
@@ -695,7 +717,13 @@ ikb_err_t ikc_decode_image(const ikc_reader_t *r, const ikb_image_info_t *img,
                            ikb_pixel_fmt_t target_fmt, ikb_dither_t dither,
                            void *out_pixels, size_t out_cap);
 
-/* 两阶段写出单章 .ikc（自动计算规范布局、对齐填充与双级 CRC-32；校验 Span/插图规则） */
+/* 图片流式写出回调：由 ikc_write 提供 write_fn/sink，库自动维护 write_at 偏移、4B 零填充及 data_crc32。
+ * pixel_fmt == NONE 的条目不触发此回调。 */
+typedef ikb_err_t (*ikc_image_blob_cb)(uint16_t image_index,
+                                       ikb_sink_fn write_fn, void *sink, void *ctx);
+
+/* 写出单章 .ikc（自动计算规范布局、对齐填充与双级 CRC-32；校验 Span/插图规则）。
+ * 内部使用 ikb_crc32_combine() 合并回填后的表 CRC 与文本段 CRC，不要求 dst 提供 read_at。 */
 ikb_err_t ikc_write(const ikb_io_t *dst, const ikc_build_meta_t *meta,
                     ikc_image_blob_cb emit_image, void *emit_ctx,
                     const ikb_alloc_t *scratch_alloc, ikc_header_t *out_hdr);
@@ -704,11 +732,26 @@ ikb_err_t ikc_write(const ikb_io_t *dst, const ikc_build_meta_t *meta,
 ### 7.3 整书与零转码合并接口（`ikb_book.h`）
 
 ```c
+/* 打开并校验 96 B Header（Level 1）：header_crc32、file_size、flags 一致性与各区段无重叠 */
 ikb_err_t ikb_open(ikb_reader_t *r, const ikb_io_t *io, const ikb_limits_t *limits);
-ikb_err_t ikb_read_meta(const ikb_reader_t *r, ikb_meta_cb cb, void *ctx);
+
+/* 校验并遍历 Metadata / TOC（Level 2）：使用 scratch_alloc 读入区段并先验 CRC，结束即释放；
+ * 回调中的字符串切片均不以 '\0' 结尾。 */
+ikb_err_t ikb_read_meta(const ikb_reader_t *r, const ikb_alloc_t *scratch_alloc,
+                        ikb_meta_cb cb, void *ctx);
+ikb_err_t ikb_read_toc(const ikb_reader_t *r, const ikb_alloc_t *scratch_alloc,
+                       ikb_toc_cb cb, void *ctx);
+
+/* 封面读取与原生像素解码（Level 2）：先验 cover_crc32 与 §5.4 合法性；
+ * ikb_decode_cover 与 ikc_decode_image 对称（JPEG/PNG 返回 IKB_ERR_UNSUPPORTED）。 */
 ikb_err_t ikb_read_cover(const ikb_reader_t *r, ikb_cover_hdr_t *out_hdr,
                          void *out_blob, size_t out_cap);
-ikb_err_t ikb_read_toc(const ikb_reader_t *r, ikb_toc_cb cb, void *ctx);
+ikb_err_t ikb_decode_cover(const ikb_reader_t *r, const ikb_alloc_t *scratch_alloc,
+                           ikb_pixel_fmt_t target_fmt, ikb_dither_t dither,
+                           ikb_cover_hdr_t *out_hdr, void *out_pixels, size_t out_cap);
+
+/* 零堆流式校验整个 Chapter Index 的 index_crc32、缺章约束、UID 唯一性与偏移递增（Level 2） */
+ikb_err_t ikb_verify_index(const ikb_reader_t *r);
 
 /* 按下标定位为 O(1)（一次 32 B read_at）。 */
 ikb_err_t ikb_get_chapter_entry(const ikb_reader_t *r, uint32_t index, ikb_chapter_entry_t *out);
@@ -740,7 +783,7 @@ void      ikb_merge_abort(ikb_merger_t *m);
 
 ### 8.1 内容源抽象（`rd_source.h`）
 
-屏蔽「整书 `.ikb`」与「按章动态加载的 `.ikc` 流（如微信读书）」之间的差异：
+屏蔽「整书 `.ikb`」与「按章动态加载的 `.ikc` 流（在线阅读客户端）」之间的差异：
 
 ```c
 typedef struct {
@@ -753,7 +796,7 @@ typedef struct {
 typedef struct {
     uint32_t  (*chapter_count)(void *ctx);
     ikb_err_t (*chapter_meta)(void *ctx, uint32_t index, rd_chapter_meta_t *out);
-    /* 打开第 index 章供 libreader 读取；对 .ikb 直接切片，对 WeRead 可读本地 .ikc 或触发拉取。
+    /* 打开第 index 章供 libreader 读取；对 .ikb 直接切片，对在线源可读本地 .ikc 或触发拉取。
      * 未就绪返回 IKB_ERR_NOT_FOUND，rd_session 显示“本章未缓存”占位页。 */
     ikb_err_t (*open_chapter)(void *ctx, uint32_t index, ikc_reader_t *out_ch);
     void      (*close_chapter)(void *ctx, uint32_t index, ikc_reader_t *ch); /* 可选 */
@@ -761,12 +804,12 @@ typedef struct {
 } rd_source_t;
 ```
 
-- 内置 `rd_source_from_ikb(&ikb_reader)`：直接读取整本 `.ikb`，自动计算全书总字节数与阅读百分比。
+- 内置 `rd_source_from_ikb(&ikb_reader)`：直接读取整本 `.ikb`（初始化时调用 `ikb_verify_index` 并累计全书 `text_raw_size`）。
 - 内置 `rd_source_from_ikc(&ikc_reader)`：读取单个 `.ikc` 章节文件（便于单测和 CLI 调试）。
 
 ### 8.2 字体抽象（`rd_font.h`）
 
-字体分两层：`rd_face_t` 表示某一具体字号与字重的字体，带自己的度量；`rd_font_t` 根据样式解析出最合适的 face。
+字体分两层：`rd_face_t` 表示某一具体字号与字重的字体，带自己的度量与预热钩子；`rd_font_t` 根据样式解析出最合适的 face。
 
 ```c
 typedef enum {
@@ -804,42 +847,44 @@ typedef struct {
     uint8_t  real_styles;    /* 本 face 原生具备的样式位（如真粗体）；缺少的由 libreader 合成 */
     int16_t (*measure_advance)(void *ctx, uint32_t codepoint);
     bool    (*get_glyph)(void *ctx, uint32_t codepoint, rd_glyph_t *out);
+    bool    (*prewarm)(void *ctx, const char *utf8, size_t len); /* 可选：给本字号外置 TTF 批量预热 */
     void   *ctx;
 } rd_face_t;
 
 typedef struct {
     /* 返回与 style 最接近的 face（宿主只有单一字号时可以总是返回同一个） */
     const rd_face_t *(*resolve)(void *ctx, const rd_text_style_t *style);
-    bool (*prewarm)(void *ctx, const char *utf8, size_t len); /* 可选：给外置 TTF 批量预热 */
     void *ctx;
 } rd_font_t;
 ```
 
 - **字号比例**：`h1 = 1.5×`、`h2 = 1.3×`、`h3 = 1.15×`、`h4..h6 = 1.0×`、`SUP/SUB = 0.7×`（相对基准字号），宿主返回最接近的 face。行高按行内各 face 的最大 `line_height` 计算。
 - **生命周期**：`get_glyph` 返回的 `bitmap` 指针有效期到同一 `rd_font_t` 下任意 face 的下一次 `get_glyph` 调用之前。
-- 分页阶段（`rd_layout`）**只调用 `measure_advance`**，不触发字模光栅化。
+- 分页阶段（`rd_layout`）**只调用 `measure_advance`**（和可选 `prewarm`），不触发字模光栅化。
 - face 的 `real_styles` 缺少 `BOLD` 时，软光栅器执行 1 px 横向 faux-bold 合成（`HEADING` 默认带 `BOLD`）。
 
 ### 8.3 v1 横排中英图文混排规格（`rd_layout.h`）
 
 #### (1) 布局配置 `rd_layout_cfg_t`
 
-| 字段 | 说明 | 推荐默认 |
-|---|---|---|
-| `viewport_w`, `viewport_h` | 视口总宽高（含边距） | 如 `684 × 1216` |
-| `margin_left/right/top/bottom` | 四周边距（px） | `36 / 36 / 40 / 40` |
-| `base_size_px` | 正文基准字号 | 如 `28` |
-| `line_gap` | 行间距（px） | `line_height * 0.35` |
-| `para_gap` | 段落额外间距（px） | `line_height * 0.6` |
-| `indent_em` | 段首缩进全角字数 | `2`（0 表示不缩进） |
-| `letter_gap` | 额外字距（px） | `0` |
-| `cjk_latin_gap` | 中英文/数字混排边界微间距（px） | `em_width / 5`（可设 `0` 关闭） |
-| `justify` | 正文续行两端对齐开关 | `true` |
-| `hang_punct` | 允许避头标点悬挂（最多 `0.35 em`，要求 `margin_right >= 0.35 em`，否则自动关闭） | `true` |
-| `avoid_lone_last_char` | 避免段末孤字 | `true` |
-| `image_mode` | `0=全部显示`, `1=仅行内图`, `2=无图(显示 alt 占位)`, `3=无图(完全隐藏)` | `0` |
-| `max_image_h` | 块级插图最大高度（`0` = 自动取正文区高度的 65%） | `0` |
-| `footnote_style` | `0=圆圈数字 ①②…`, `1=[注1]`, `2=隐藏标记` | `0` |
+间距类字段使用 `int16_t`，约定 **`< 0`（如 `-1`）表示按正文 face 自动推导，`0` 表示显式零间距**：
+
+| 字段 | 类型 | 说明 | 推荐默认 |
+|---|---|---|---|
+| `viewport_w`, `viewport_h` | `uint16_t` | 视口总宽高（含边距） | 如 `684 × 1216` |
+| `margin_left/right/top/bottom` | `uint16_t` | 四周边距（px） | `36 / 36 / 40 / 40` |
+| `base_size_px` | `uint16_t` | 正文基准字号 | 如 `28` |
+| `line_gap` | `int16_t` | 行间距（px；`< 0` 自动取 `line_height * 0.35`） | `-1` |
+| `para_gap` | `int16_t` | 段落额外间距（px；`< 0` 自动取 `line_height * 0.6`） | `-1` |
+| `indent_em` | `uint8_t` | 段首缩进全角字数（`0` 表示不缩进） | `2` |
+| `letter_gap` | `int16_t` | 额外字距（px） | `0` |
+| `cjk_latin_gap` | `int16_t` | 中英文/数字混排边界微间距（px；`< 0` 自动取 `em_width / 5`，`0` 关闭） | `-1` |
+| `justify` | `bool` | 正文续行两端对齐开关 | `true` |
+| `hang_punct` | `bool` | 允许避头标点悬挂（最多 `0.35 em`，要求 `margin_right >= 0.35 em`，否则自动关闭） | `true` |
+| `avoid_lone_last_char` | `bool` | 避免段末孤字 | `true` |
+| `image_mode` | `uint8_t` | `0=全部显示`, `1=仅行内图`, `2=无图(显示 alt 占位)`, `3=无图(完全隐藏)` | `0` |
+| `max_image_h` | `uint16_t` | 块级插图最大高度（`0` = 自动取正文区高度的 65%） | `0` |
+| `footnote_style` | `uint8_t` | `0=圆圈数字 ①②…`, `1=[注1]`, `2=隐藏标记` | `0` |
 
 #### (2) 块级与行内语义渲染规则
 
@@ -851,9 +896,9 @@ typedef struct {
    - 立即结束当前行，**不**插入 `para_gap`，**不**应用首行缩进，当前行**不**做两端对齐拉伸（适合诗歌、书信、对联）。
 3. **标题（`IKB_SPAN_HEADING`, level 1..6）**：
    - 按 §8.2 比例放大字号，不缩进、不两端对齐、应用 `RD_STYLE_HEADING | RD_STYLE_BOLD`；`level 1` 默认居中（可配左对齐）；段前加 `para_gap * 1.2`、段后加 `para_gap * 0.8`。
-   - **孤行保护（Keep-with-next）**：若标题块落在当前页底部，下方已不足以容纳后续至少 1 行正文（且当前页并非空页），则将整个标题块整体推至下一页页首。
+   - **孤行保护（Keep-with-next）**：仅当**当前页已有前序非标题内容**且**标题之后仍有下一条目**，但页尾剩余高度不足以容纳标题后的首行正文（或首张图）时，将整个标题块整体推至下一页页首一次（避免对连续多级标题、章末标题或后接超大块级图引发死循环）。
 4. **引用块（`IKB_SPAN_QUOTE`）**：
-   - 左侧额外缩进 `depth * em_width`，可用行宽相应收缩；渲染阶段在左侧绘制 2–3 px 竖直灰/黑装饰线。
+   - 有效嵌套深度取覆盖该段的所有活跃 `QUOTE` Span 的 **`depth = max(arg)`**（不累加）。左侧额外缩进 `depth * em_width`，可用行宽相应收缩；渲染阶段在左侧绘制 2–3 px 竖直灰/黑装饰线。
 5. **代码块（`IKB_SPAN_CODE_BLOCK`）**：
    - 使用 `RD_STYLE_CODE`，保留连续空格，`\t` 按 4 空格制表位展开，禁用首行缩进与两端对齐，按字符硬折行；渲染阶段可绘浅灰背景框（L8/I4 下 `0xEC` 浅灰，I1 下细边框）。
 6. **水平分隔线（`IKB_SPAN_HR`）**：
@@ -862,7 +907,7 @@ typedef struct {
    - 在 `Text[text_offset]` 之前生成内联注标元素（如 `①`），参与断行宽度计算且与前字粘连（**脚注标不单独落于行首**，按避头标点规则处理）。
    - `rd_layout_page_footnotes()` 零拷贝返回本页出现的所有脚注列表。
 8. **插图**（尺寸一律使用 `enc_w/enc_h`）：
-   - **行内小图**（`IS_INLINE`）：等比缩放至高度 `<= line_height * 1.2`、宽度 `<= em_width * 4`，作为行内原子元素与文字同行混排、垂直居中对齐；行尾放不下时整图折到下一行。
+   - **行内小图**（`IS_INLINE`）：等比缩放至高度 `<= line_height * 1.2`、宽度 `<= em_width * 4`，作为行内原子元素与文字同行混排、垂直居中对齐；行尾放不下时整图折到下一行。同一文本行可包含多张行内图。
    - **块级插图**：独立成块，`draw_w = min(avail_w, enc_w)`（不放大），再按 `max_image_h` 等比缩小，水平居中；当前页剩余高度不足且非页首时自动换页。
    - **整页图**：只由 `Images[].FULL_PAGE` 决定——该图前后强制分页，忽略边距直接适配整个 `(viewport_w, viewport_h)`。`IKC1.PAGE_IMAGES` / `IKB1.PAGE_IMAGES` 只作提示（如切换到漫画模式 UI），写端必须在每张满屏图上置 `FULL_PAGE`。
    - JPEG/PNG 图的排版与原生格式完全相同，像素在首次显示时经 §8.4 解码器获得。
@@ -889,23 +934,26 @@ typedef struct {
   - 剩余像素 `slack = avail_w - used_w` 先分给西文词间空格，每个空格最多额外 `+0.5 em`；
   - 余下部分用 Bresenham 整数累加，均匀分摊到 CJK 字符间隙（不在西文单词内部插入字距）；
   - 当 `slack > avail_w * 0.35` 时（如超长西文单词折行留出大空洞），放弃拉伸，按左对齐显示。
-- **段末孤字**（`avoid_lone_last_char`）：若段落最后一行只剩 1 个 CJK 字（不计标点），应当尝试从上一行带一个字下来（通过两端对齐吸收空间），使最后一行至少有 2 个字。
+- **段末孤字**（`avoid_lone_last_char`）：若段落最后一行只剩 1 个 CJK 字（不计标点），且同时满足以下 3 项守卫条件时，从上一行拉 1 个字下来：
+  1. 本段至少 2 行，且上一行是以自动折行结束（不是 `U+2028` 显式软换行）；
+  2. 拉走 1 字后，上一行的新剩余空白 `slack <= avail_w * 0.35`；
+  3. 拉走 1 字后，上一行新的末尾字符不是避尾标点。
 
 #### (4) 稳定锚点与低内存数据结构
 
 - `rd_layout_t` **不复制任何正文字符串**，仅保存定长数组：
-  - `rd_item_t items[]`：每行/每块固定约 24 B（`text_offset`, `text_len`, `x`, `y`, `w`, `h`, `kind`, `flags`, `image_index`, `extra_px`）。
+  - `rd_item_t items[]`：每行/每块固定约 24 B（`text_offset`, `text_len`, `x`, `y`, `w`, `h`, `kind`, `flags`, `image_index`, `extra_px`）。其中 `image_index` 仅在 `kind == RD_ITEM_BLOCK_IMAGE` 时指向块级插图；文本行（`RD_ITEM_TEXT_LINE`）中可含 0、1 或多个行内 `U+FFFC` 图，由 `rd_shape_line()` 顺序匹配 `Images[]` 并逐个回调 `on_image`。
   - `uint32_t page_starts[]`：每页在 `items[]` 中的起始下标。
-- **行内字形坐标不存储**：由 `rd_shape_line(layout, item, cb)` 根据同样的输入（正文、Span、face、配置、`extra_px`）确定性重算。排版阶段、内置光栅器、绘制回调三方共用这一个实现，保证测量结果与渲染结果完全一致。
+- **行内字形与行内图坐标不存储**：由 `rd_shape_line(layout, item, cb)` 根据同样的输入（正文、Span、Images、face、配置、`extra_px`）确定性重算。排版阶段、内置光栅器、绘制回调三方共用这一个实现，保证测量结果与渲染结果完全一致。
 - 内存估算：10,000 汉字的普通章节，按正文宽 612 px、字号 28 px 计算约每行 21 字，加上段末不满行共约 500–600 行，`rd_layout_t` 总占用约 **14 KiB**。
 - **重排定位**：调字号/换字体/改边距后重新 `rd_layout_build()`，再调用 `rd_layout_page_at(&layout, anchor_utf8_offset)`，对 `page_starts` 做 `O(log P)` 二分查找，回到包含锚点的页。锚点的保存与更新规则见 §8.5。
 
 ### 8.4 渲染管线（`rd_render.h`）
 
 1. **下层：绘制原语回调 `rd_draw_ops_t`**（适合接 LVGL / GPU / 自定义驱动）：
-   - `on_glyph_run(x0, baseline_y, const rd_glyph_pos_t *glyphs, uint16_t n, const rd_face_t *face, uint8_t style_flags, ctx)`：`rd_glyph_pos_t { uint32_t codepoint; int16_t x; }`，`x` 为已应用两端对齐、混排间距、字距后的**最终坐标**，宿主无需重做任何排版计算；
-   - `on_rect(x, y, w, h, gray_l8, filled, ctx)`；
-   - `on_image(x, y, draw_w, draw_h, image_index, const ikb_image_info_t *info, ctx)`。
+   - `on_glyph_run(x0, baseline_y, const rd_glyph_pos_t *glyphs, uint16_t n, const rd_face_t *face, uint8_t style_flags, ctx)`：`rd_glyph_pos_t { uint32_t codepoint; int16_t x; }`，`x` 为已应用两端对齐、混排间距、字距后的**最终坐标**，宿主无需重做任何排版计算（`SUP`/`SUB` 通过拆分为带偏移 `baseline_y` 的独立 run 表达）；
+   - `on_rect(x, y, w, h, gray_l8, filled, ctx)`（用于引用竖线、代码块背景/边框、分隔线、下划线、删除线与缺图占位框）；
+   - `on_image(x, y, draw_w, draw_h, image_index, const ikb_image_info_t *info, ctx)`（块级图与行内图统一走此回调）。
 2. **图片解码器注入 `rd_image_decoder_t`**（JPEG/PNG 等 `libikb` 不解码的格式）：
    ```c
    typedef struct {
@@ -980,7 +1028,7 @@ ikb-reader book.ikb --font MiSans.ttf --size 28 --width 684 --height 1216 --scal
 
 | 工具 | 外部依赖 | 核心能力 |
 |---|---|---|
-| `ikb-inspect` | 零依赖 | 解析并打印 `.ikb`/`.ikc` Header、Metadata TLV、多级 TOC、Chapter Index（含缺章）、每图格式/压缩率；`--verify` 执行全量 4 级 CRC、规范布局、Span/插图规则与镜像一致性校验 |
+| `ikb-inspect` | 零依赖 | 解析并打印 `.ikb`/`.ikc` Header、Metadata TLV、多级 TOC、Chapter Index（含缺章）、每图格式/压缩率；`--verify` 执行全量 4 级 CRC、规范布局、flags 一致性、Span/插图规则与镜像一致性校验 |
 | `ikb-merge` | 零依赖 | `--pack` 将多份 `.ikc` + 目录/元数据/封面零转码拼成 `.ikb`（`--missing <uid>[:size]` 写缺章占位，`--verify-all` 校验全部图片 CRC）；`--split` 从 `.ikb` 零转码拆出全部 `.ikc` |
 | `txt2ikb` | 零依赖 | UTF-8 TXT 章节启发式识别、段落规范化（空行折叠，§4.5）、默认 `512 KiB` 段落边界拆章（`--max-chapter-bytes` 可配）、LZ4 压缩输出 `.ikb` |
 | `epub2ikb` | 仅 `third_party/` 单头文件 | `miniz` 解包 EPUB → 自研流式 XHTML 状态机提取 `Spans`/`Footnotes`/`Images`（插入 `U+FFFC`、`<br/>` 转 `U+2028`）→ `stb_image`/`stb_image_resize2` 下采样转 `I4`（`--image-width`、`--dither none\|bayer\|fs`，默认 `none`）+ `min(LZ4, PackBits, RAW)` → 输出 `.ikb` |
@@ -989,30 +1037,31 @@ ikb-reader book.ikb --font MiSans.ttf --size 28 --width 684 --height 1216 --scal
 
 ---
 
-## 10. ESP32-S3 / ESP32-S31 资源预算与系统集成
+## 10. ESP32-S3 / ESP32-S31 资源预算与宿主集成
 
 ### 10.1 典型内存与栈预算（MCU 端，估算，待 M4 实测）
 
 | 模块/操作 | 栈占用 | 堆 / PSRAM 峰值 | 说明 |
 |---|---:|---:|---|
 | `ikb_open` / `ikc_open` | < 256 B | 0 B | 仅读 96 B / 64 B 头并验 CRC |
+| `ikb_verify_index` | < 256 B | 0 B（4 KiB 栈/静态块） | 流式校验 `index_crc32` |
 | `ikc_load_meta_and_text`（30 KiB 章节） | < 384 B | RAW：~30 KiB；LZ4：峰值 ~48 KiB（owner ~30 + scratch ~18），稳态 ~30 KiB | 零图片 I/O；scratch 在解压后立即释放（§7.2） |
 | `ikc_decode_image`（`600×400 I4` → `L8`） | < 384 B | ~120 KiB（`I4`）或 ~240 KiB（`L8`） | 仅翻到含图页时单张触发；原生格式无额外解码工作区 |
-| JPEG 直通图（宿主解码器） | 视解码器 | 解码器工作区（TJpgDec 约数 KiB）+ Blob + 输出 L8 | 仅 `.wrz → .ikc` 直通路径；首次显示该页时触发 |
+| JPEG 直通图（宿主解码器） | 视解码器 | 解码器工作区（如 TJpgDec 约数 KiB）+ Blob + 输出 L8 | 仅在线直通路径；首次显示该页时触发 |
 | `rd_layout_build`（30 KiB 章节） | < 512 B | ~14 KiB | 零文本拷贝，全为偏移/坐标数组 |
 | `ikb_merge`（`.ikc` → `.ikb`） | < 512 B | 4 KiB 拷贝缓冲 + `N × 32 B` 索引 | 500 章索引仅 16 KiB |
 | `rd_raster_page`（`684×1216`） | < 512 B | ~812 KiB（`L8`）/ ~406 KiB（`I4`）/ ~102 KiB（`I1`） | 推荐 `I4`，复用宿主现有单帧显示缓冲 |
 
 > 开章总耗时通常由 SD 卡 I/O 主导（数十 KiB 级读取约 10 ms 量级），解压与 CRC 为次要项。
 
-### 10.2 与 `libweread` / `weread-firmware` 的演进衔接
+### 10.2 外部宿主演进模式（参考）
 
-1. **阶段 A（替换章节缓存格式）**：`libweread` 新增 `.wrz → .ikc` 离线展开路径（置 `TEXT_VERBATIM`，图片 JPEG/PNG 直通），在 `weread-firmware` 中以单一 `.ikc` 取代当前并存的 `.wrc` + `.wrt` 双轨，消除重复存储与开章全量图片解码阻塞。
-   - **代价说明**：直通图在**首次显示含图页时**仍需板端解码 JPEG/PNG。这一阶段的收益是“开章不再解图、只解当前页的图”，并不能完全消除解码开销。
-   - **可选缓解**：设备空闲或充电时，在后台把直通图转码为 `I4`，生成新的 `.ikc` 并按 §6.3 原子替换。由于 `.ikc` 自包含，转码不影响其他章节。
-   - 离线面板支持把已缓存的 `.ikc` 零转码合并导出为 `.ikb`，未缓存章节写缺章占位（§5.6）。
-2. **阶段 B（统一本地书库格式）**：固件本地阅读器新增 `.ikb` 格式支持，PC 端用 `epub2ikb`/`txt2ikb` 预转成 `.ikb` 拷入 SD 卡，消除设备端解析 EPUB 与解码彩色大图的开销。
-3. **阶段 C（统一阅读排版引擎）**：逐步将固件微信读书与本地阅读器的横排排版/软光栅管线收敛到 `libreader`，实现桌面 `ikb-reader` 与 470 实机排版逻辑单一代码源。
+嵌入式宿主通常可按三步渐进接入：
+1. **接入 `libs/ikb`**：用 `.ikc` 替代私有单章缓存，用 `.ikb` 替代本地整书归档；支持零转码合并 `.ikc → .ikb`（含缺章占位）。
+2. **注入平台适配**：实现带锁的 FatFS `ikb_io_t`、PSRAM `ikb_alloc_t`、`.tmp/.bak` 原子发布开机恢复（§6.3）与可选的 JPEG/PNG `rd_image_decoder_t`（§8.4）。
+3. **接入 `libs/reader`**：实现 `rd_source_t` 与 `rd_font_t`/`rd_face_t`，让本地书库与在线流式章节共享同一套横排与 `I4` 软光栅管线。
+
+具体到外部在线阅读协议与 ESP32-S31 实机固件的详细集成方案、云端 UTF-16 进度核对与实机压测计划，见独立文档 [integration-weread.md](integration-weread.md)。
 
 ---
 
@@ -1020,10 +1069,10 @@ ikb-reader book.ikb --font MiSans.ttf --size 28 --width 684 --height 1216 --scal
 
 | 阶段 | 交付内容 | 验收标准 |
 |---|---|---|
-| **M1: `libikb` 核心与基础 CLI** | `libs/ikb`（CRC-32、PackBits、LZ4_RAW、I1/I2/I4/L8 与抖动、IKC1/IKB1 读写、规范布局校验、缺章占位与零转码合并）、`libs/ikb/port`、`ikb-inspect`、`ikb-merge`、`test_codec`、`test_format`、`tests/fuzz/`、`tests/testdata/` 首批样本 | C11 `-Wall -Wextra -Werror` 零警告通过；往返/零转码拼接/缺章/截断/越界/单字节 CRC 篡改测试全部通过；LZ4 产出可被参考实现 `LZ4_decompress_safe` 解码；ASan+UBSan 下各 fuzz 入口连续运行 1 小时无崩溃；ESP-IDF 组件可独立编过 |
-| **M2: `libreader` v1 与无头渲染** | `libs/reader`（`rd_source`、`rd_font`/`rd_face`、CJK 避头尾、西文断词、两端对齐、块级/行内样式、脚注、行内/块级插图、`rd_shape`、软光栅器 L8/I4/I1、图片解码器注入、`rd_session`）、`ikb-render` CLI、`test_reader` | `ikb-render` 可将含标题/软换行/引用/代码块/脚注/行内图/插图的测试 `.ikb` 正确渲染，并与 `tests/testdata/` 中的期望 PGM 一致；避头尾用例覆盖 `“”‘’`、`——`、`……`；连续调整字号 N 次后恢复原字号，页首偏移不变 |
+| **M1: `libikb` 核心与基础 CLI** | `libs/ikb`（CRC-32 + combine、PackBits、LZ4_RAW、I1/I2/I4/L8 与抖动、IKC1/IKB1 读写、规范布局与 flags 一致性校验、`ikb_decode_cover`、`ikb_verify_index`、缺章占位与零转码合并）、`libs/ikb/port`、`ikb-inspect`、`ikb-merge`、`test_codec`、`test_format`、`tests/fuzz/`、`tests/testdata/` 首批样本 | C11 `-Wall -Wextra -Werror` 零警告通过；往返/零转码拼接/缺章/截断/越界/单字节 CRC 篡改测试全部通过；LZ4 产出可被参考实现 `LZ4_decompress_safe` 解码；ASan+UBSan 下各 fuzz 入口连续运行 1 小时无崩溃；ESP-IDF 组件可独立编过 |
+| **M2: `libreader` v1 与无头渲染** | `libs/reader`（`rd_source`、`rd_font`/`rd_face`、CJK 避头尾、西文断词、两端对齐、块级/行内样式、脚注、行内/块级插图、`rd_shape`、软光栅器 L8/I4/I1、图片解码器注入、`rd_session`）、`ikb-render` CLI、`test_reader` | `ikb-render` 可将含标题/软换行/引用/代码块/脚注/多行内图/块级插图的测试 `.ikb` 正确渲染，并与 `tests/testdata/` 中的期望 PGM 一致；避头尾用例覆盖 `“”‘’`、`——`、`……`；连续调整字号 N 次后恢复原字号，页首偏移不变 |
 | **M3: 桌面 `ikb-reader` 与转换器** | `apps/reader/main_sdl.c`（SDL2 684×1216 仿真器）、`image_stb.c`、`txt2ikb`、`epub2ikb` | 真实中文图文 EPUB 与长篇 TXT 可一键转 `.ikb`，在 `ikb-reader` 中流畅翻页、弹目录、调字号、查脚注、切换灰度/二值预览；相同输入两次转换输出逐字节一致 |
-| **M4: 嵌入式实机集成** | 接入 `libweread`（`.wrz → .ikc`）与 `weread-firmware`（ESP32-S31 实机 `WeReadPerf` 对比压测）、FatFS 适配器与 §6.3 开机恢复 | 图文书开章 `read + img` 耗时较 `.wrc` 显著下降，内存峰值可控；用实测数据替换 §3.3、§8.4、§10.1 中的全部估算值；掉电注入测试下书库无半截文件 |
+| **M4: 嵌入式实机集成与压测** | 外部固件集成（参见 [integration-weread.md](integration-weread.md)）、FatFS 适配器、§6.3 开机恢复与 ESP32-S31 实机性能采集 | 用实测数据替换 §3.3、§8.4、§10.1 中的全部估算值；掉电注入测试下书库无半截文件 |
 
 ---
 
@@ -1034,50 +1083,28 @@ ikb-reader book.ikb --font MiSans.ttf --size 28 --width 684 --height 1216 --scal
 | 版本 | 日期 | 说明 |
 |---|---|---|
 | r1 | 2026-12-29 | 初稿（`b45f37f`） |
-| r2 | 2026-12-29 | 依据 [design-review.md](design-review.md) 修订，主要变更如下 |
+| r2 | 2026-12-29 | 依据 [design-review.md](design-review.md) 全面修订（`0b1134e`） |
+| r3 | 2026-12-29 | 依据 [design-r2-review.md](design-r2-review.md) 完成二轮修订（v1.0 冻结候选） |
 
-r2 主要变更（括号内为评审意见编号）：
+r3 主要变更（括号内为二轮评审编号）：
 
-- **格式（不兼容 r1）**：
-  - IKC1 头部重排，`span_count` 改为 `u32`（H2）；
-  - 软换行改用 `U+2028`，`kind = 2` 改为保留（H2）；
-  - 插图使用 `U+FFFC` 占位，块级图单独成段（H1）；
-  - `pixel_fmt != NONE` 时 `enc_w/enc_h` 必须非 0（H3）。
-- **格式规则补充**：
-  - compat/incompat 标志位与版本策略（M1）；
-  - Span 语义规则与排序决胜键（M2、M3）；
-  - 正文文本模型与 `TEXT_VERBATIM`（M5、M6）；
-  - IKC1 规范布局（M16）；
-  - PackBits 按行独立编码，LZ4 块尾规则与溢出检查（M10、M11）；
-  - 镜像一致性校验与缺章占位（M7、M8）；
-  - `CREATED_AT` 默认不写（M4）；
-  - Cover 与 TLV 细节、Chapter Index 对齐说明、灰度空间（L9–L11）。
-- **安全与落盘**：原子发布流程与 FatFS 开机恢复（M9）。
-- **API**：
-  - `ikb_io_t` 改为无状态 `read_at`（M13）；
-  - 拆分 owner/scratch 缓冲，视图改用访问函数（M12）；
-  - `ikc_decode_image` 增加 dither 参数，JPEG/PNG 返回 `UNSUPPORTED`（H4）；
-  - 新增 `ikb_merge_add_missing()`（M8）。
-- **libreader**：
-  - 字体改为 `rd_font_t` + `rd_face_t` 两层（H8）；
-  - 补全避头尾表，西文断词改用 UAX #14 子集（H6、H7）；
-  - 新增 `rd_image_decoder_t`（H4）；
-  - 改为 `on_glyph_run`，增加共用的 `rd_shape_line`（M14）；
-  - 抖动图缩放规则（H5）；
-  - 新增 `I4` 帧缓冲（L2）；
-  - 整页图优先级（L3）；
-  - 新增 `rd_session` 章节，含锚点规则、缺章、进度、刷新提示（M15、L8）；
-  - 补充排版细节（L12、L13）。
-- **工程**：
-  - `ikb_stdio` 移至 `libs/ikb/port/`，修正第三方库许可描述（L1）；
-  - 新增 fuzz 与标准测试样本（L5）；
-  - 性能数字标注为估算（L6）；
-  - 新增规范用语约定，收敛措辞（L7）；
-  - 预留列表、表格、链接、着重号、ruby 的 `kind` 编号（L4）。
+- **格式规范修正**：
+  - 修正 `IKC1.text_raw_size` 与 `U+FFFC` 占位矛盾（`R2-H1`）；
+  - 块级 Span `kind` 顺排为 `1..5`（`6..7` 预留 v2），移除 r1 历史空洞（`R2-L2`）；
+  - 明确章末不留空段落、转换器忽略章尾 `<hr/>`（`R2-M1`）；
+  - 明确 §3.1 控制字符约束优先于 `TEXT_VERBATIM`，且规范化必须保留 `U+00AD`/`U+2028`/`U+200D`（`R2-M2`）；
+  - 补齐 `flags` 存在位一致性、Cover 头部校验、`meta_size` 语义、非缺章偏移严格递增、半缺章禁令与缺章 TOC `text_offset = 0`（`R2-M3`、`R2-M4`）；
+  - TOC 层级步进改为写端应当规范化、读端宽容不拒整书（`R2-L3`）。
+- **`libikb` API 修正**：
+  - `ikc_image_blob_cb` 改用 `ikb_sink_fn` 适配无状态 `ikb_io_t`，引入 `ikb_crc32_combine()` 支持只写 `dst`（`R2-H2`）；
+  - `ikb_read_meta` / `ikb_read_toc` 增加 `scratch_alloc`，补齐 `ikb_decode_cover` 与 `ikb_verify_index`（`R2-H3`）；
+  - `ikc_load_meta_and_text` 明确 `LZ4_RAW` 读入末尾 0 填充与 `scratch_alloc == NULL` 回退；`ikc_view_image` 补 `out_alt` 并注明串池指针非 NUL 结尾（`R2-M5`）。
+- **`libreader` 细化**：
+  - 将 `prewarm` 移至 `rd_face_t`（`R2-M6`）；
+  - 补齐单行多行内图、嵌套 `QUOTE` 取 `max(arg)`、块级图禁套 `HEADING`/`CODE_BLOCK`、标题 Keep-with-next 守卫、段末孤字 3 项守卫与 `-1` 自动间距约定（`R2-M7`）。
+- **文档解耦**：将 WeRead / 特定固件集成内容全部拆出至 [integration-weread.md](integration-weread.md)（`R2-L1`、`R2-L4`）。
 
 ### 12.2 待决问题
 
-1. **微信读书进度计数口径**：WeRead 云端的 UTF-16 偏移是否计入段落换行、`<br/>` 和插图？§4.5 的换算公式假设插图不计入、换行 1:1 计入，需要在 M4 用真实数据核对，必要时调整 `TEXT_VERBATIM` 的映射规则。
-2. **微信读书专用内容的位置**：`.wrz`、`bookId`、`libweread` 等内容目前散落在正文中，是否移到独立附录，让开源规范保持中立？
-3. **ESP32-S31 性能基线**：§3.3、§8.4、§10.1 的全部数字为估算，待 M4 实测替换。
-4. **后台转码策略**：§10.2 的 JPEG → `I4` 后台转码是否默认开启，以及触发条件（空闲、充电、Wi-Fi 下载完成后）。
+1. **ESP32-S31 实机性能基线**：§3.3、§8.4、§10.1 的全部性能数字为估算，待 M4 上板实测回填。
+2. **外部在线源特定核对项**：WeRead UTF-16 进度计数口径与可选后台转码策略已移至 [integration-weread.md](integration-weread.md) §3–§4 跟踪。
