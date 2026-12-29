@@ -1405,6 +1405,110 @@ static bool probe_jpeg_size(const uint8_t *data, size_t len, uint16_t *out_w, ui
     return false;
 }
 
+static bool parse_svg_positive_dim(const char *s, uint16_t *out_px) {
+    if (s == NULL) return false;
+    while (*s != '\0' && isspace((unsigned char)*s)) s++;
+    if (*s == '\0' || *s == '-' || *s == '+') return false;
+    char *endp = NULL;
+    double val = strtod(s, &endp);
+    if (endp == s || !(val > 0.0)) return false;
+    while (*endp != '\0' && isspace((unsigned char)*endp)) endp++;
+    if (*endp == '%') return false; /* relative percentage has no intrinsic pixel size */
+    if (slice_eq_ci(endp, strlen(endp), "pt")) val = (val * 4.0) / 3.0;
+    else if (slice_eq_ci(endp, strlen(endp), "in")) val *= 96.0;
+    else if (slice_eq_ci(endp, strlen(endp), "cm")) val *= 37.79527559;
+    else if (slice_eq_ci(endp, strlen(endp), "mm")) val *= 3.779527559;
+    if (val < 1.0) val = 1.0;
+    if (val > 65535.0) val = 65535.0;
+    *out_px = (uint16_t)(val + 0.5);
+    return *out_px > 0u;
+}
+
+static bool probe_svg_size(const uint8_t *data, size_t len, uint16_t *out_w, uint16_t *out_h) {
+    if (data == NULL || len < 5u) return false;
+    size_t scan_lim = (len > 4096u) ? 4096u : len;
+    bool saw_svg = false;
+    for (size_t i = 0u; i + 4u <= scan_lim; i++) {
+        if (slice_eq_ci((const char *)(data + i), 4u, "<svg")) {
+            saw_svg = true;
+            break;
+        }
+    }
+    if (!saw_svg) return false;
+
+    xml_lexer_t xl;
+    xml_lexer_init(&xl, data, scan_lim);
+    xml_tok_t tok;
+    str_buf_t sw, sh, vb;
+    memset(&sw, 0, sizeof(sw));
+    memset(&sh, 0, sizeof(sh));
+    memset(&vb, 0, sizeof(vb));
+
+    bool ok = false;
+    while (xml_next_tok(&xl, &tok) != XML_TOK_EOF) {
+        if (tok.kind == XML_TOK_TAG_OPEN && local_name_eq_ci(tok.ptr, tok.len, "svg")) {
+            uint16_t pw = 0u, ph = 0u;
+            bool has_vb = xml_get_attr(&tok, "viewBox", false, &vb);
+            if (has_vb && vb.len > 0u) {
+                /* Prefer clean viewBox user units first if positive integers/floats */
+                const char *p = vb.data;
+                double nums[4] = { 0.0, 0.0, 0.0, 0.0 };
+                int cnt = 0;
+                while (*p != '\0' && cnt < 4) {
+                    while (*p != '\0' && (isspace((unsigned char)*p) || *p == ',')) p++;
+                    if (*p == '\0') break;
+                    char *endp = NULL;
+                    nums[cnt] = strtod(p, &endp);
+                    if (endp == p) break;
+                    cnt++;
+                    p = endp;
+                }
+                if (cnt == 4 && nums[2] > 0.0 && nums[3] > 0.0) {
+                    double vw = nums[2] > 65535.0 ? 65535.0 : nums[2];
+                    double vh = nums[3] > 65535.0 ? 65535.0 : nums[3];
+                    pw = (uint16_t)(vw + 0.5);
+                    ph = (uint16_t)(vh + 0.5);
+                }
+            }
+            if (pw == 0u || ph == 0u) {
+                bool hw = xml_get_attr(&tok, "width", false, &sw) && parse_svg_positive_dim(sw.data, &pw);
+                bool hh = xml_get_attr(&tok, "height", false, &sh) && parse_svg_positive_dim(sh.data, &ph);
+                if (!hw || !hh) {
+                    pw = 0u;
+                    ph = 0u;
+                }
+            }
+            if (pw > 0u && ph > 0u) {
+                *out_w = pw;
+                *out_h = ph;
+                ok = true;
+            }
+            break;
+        }
+    }
+    sb_free(&sw);
+    sb_free(&sh);
+    sb_free(&vb);
+    return ok;
+}
+
+static bool probe_image_buf_dims(const uint8_t *raw, size_t raw_len, uint16_t *out_w, uint16_t *out_h) {
+    if (probe_png_size(raw, raw_len, out_w, out_h)
+        || probe_jpeg_size(raw, raw_len, out_w, out_h)
+        || probe_svg_size(raw, raw_len, out_w, out_h)) {
+        return true;
+    }
+    if (raw_len <= (size_t)INT32_MAX) {
+        int ix = 0, iy = 0, ic = 0;
+        if (stbi_info_from_memory(raw, (int)raw_len, &ix, &iy, &ic) != 0 && ix > 0 && iy > 0) {
+            *out_w = (uint16_t)(ix > 65535 ? 65535 : ix);
+            *out_h = (uint16_t)(iy > 65535 ? 65535 : iy);
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool probe_zip_image_dims(mz_zip_archive *zip, const char *zip_path, uint16_t *out_w, uint16_t *out_h) {
     size_t raw_len = 0u;
     uint8_t *raw = epub_extract_entry(zip, zip_path, &raw_len);
@@ -1412,15 +1516,7 @@ static bool probe_zip_image_dims(mz_zip_archive *zip, const char *zip_path, uint
         free(raw);
         return false;
     }
-    bool ok = probe_png_size(raw, raw_len, out_w, out_h) || probe_jpeg_size(raw, raw_len, out_w, out_h);
-    if (!ok && raw_len <= (size_t)INT32_MAX) {
-        int ix = 0, iy = 0, ic = 0;
-        if (stbi_info_from_memory(raw, (int)raw_len, &ix, &iy, &ic) != 0 && ix > 0 && iy > 0) {
-            *out_w = (uint16_t)(ix > 65535 ? 65535 : ix);
-            *out_h = (uint16_t)(iy > 65535 ? 65535 : iy);
-            ok = true;
-        }
-    }
+    bool ok = probe_image_buf_dims(raw, raw_len, out_w, out_h);
     free(raw);
     return ok;
 }
@@ -1456,15 +1552,7 @@ static bool encode_single_image(mz_zip_archive *zip, const char *zip_path,
     /* 1. --no-images mode (chapters only; cover omitted by caller) */
     if (opts->no_images) {
         uint16_t pw = 0u, ph = 0u;
-        bool probed = probe_png_size(raw, raw_len, &pw, &ph) || probe_jpeg_size(raw, raw_len, &pw, &ph);
-        if (!probed) {
-            int ix = 0, iy = 0, ic = 0;
-            if (stbi_info_from_memory(raw, (int)raw_len, &ix, &iy, &ic) != 0 && ix > 0 && iy > 0) {
-                pw = (uint16_t)(ix > 65535 ? 65535 : ix);
-                ph = (uint16_t)(iy > 65535 ? 65535 : iy);
-                probed = true;
-            }
-        }
+        bool probed = probe_image_buf_dims(raw, raw_len, &pw, &ph);
         free(raw);
         out->orig_w    = probed ? pw : 0u;
         out->orig_h    = probed ? ph : 0u;
@@ -1511,8 +1599,10 @@ static bool encode_single_image(mz_zip_archive *zip, const char *zip_path,
     /* 3. Native grayscale decode via stb_image -> composite alpha on white -> BT.601 L8 */
     int iw = 0, ih = 0, icomp = 0;
     stbi_uc *rgba = stbi_load_from_memory(raw, (int)raw_len, &iw, &ih, &icomp, 4);
-    free(raw);
     if (rgba == NULL || iw <= 0 || ih <= 0 || iw > 65535 || ih > 65535) {
+        uint16_t fallback_w = 0u, fallback_h = 0u;
+        (void)probe_svg_size(raw, raw_len, &fallback_w, &fallback_h);
+        free(raw);
         if (rgba != NULL) {
             stbi_image_free(rgba);
         }
@@ -1521,11 +1611,14 @@ static bool encode_single_image(mz_zip_archive *zip, const char *zip_path,
             memset(out, 0, sizeof(*out));
             return false;
         }
+        out->orig_w    = fallback_w;
+        out->orig_h    = fallback_h;
         out->pixel_fmt = IKB_PIX_NONE;
         out->codec     = IKB_CODEC_RAW;
         out->flags     = (uint16_t)(base_flags | IKB_IMG_FLAG_SOURCE_MISSING);
         return true;
     }
+    free(raw);
 
     bool has_alpha = (icomp == 2 || icomp == 4);
     uint16_t src_w = (uint16_t)iw;
@@ -2776,18 +2869,34 @@ static bool xhtml_emit_image_element(xhtml_state_t *st, const xml_lexer_t *xl_cu
                            || (st->cur_active && st->cur.text.len > 0u)
                            || peek_has_following_inline_text(xl_cur);
             if (inline_ctx) {
-                uint16_t pw = 0u, ph = 0u;
-                if (width_attr != NULL && height_attr != NULL) {
-                    unsigned long aw = strtoul(width_attr, NULL, 10);
-                    unsigned long ah = strtoul(height_attr, NULL, 10);
-                    if (aw > 0ul && aw <= 65535ul && ah > 0ul && ah <= 65535ul) {
-                        pw = (uint16_t)aw;
-                        ph = (uint16_t)ah;
-                    }
+                uint16_t aw = 0u, ah = 0u;
+                if (width_attr != NULL) {
+                    unsigned long v = strtoul(width_attr, NULL, 10);
+                    if (v > 0ul && v <= 65535ul) aw = (uint16_t)v;
                 }
-                if ((pw == 0u || ph == 0u) && !probe_zip_image_dims(st->zip, img_zip_path.data, &pw, &ph)) {
-                    pw = 0u;
-                    ph = 0u;
+                if (height_attr != NULL) {
+                    unsigned long v = strtoul(height_attr, NULL, 10);
+                    if (v > 0ul && v <= 65535ul) ah = (uint16_t)v;
+                }
+                uint16_t pw = aw, ph = ah;
+                if (pw == 0u || ph == 0u) {
+                    uint16_t iw = 0u, ih = 0u;
+                    if (probe_zip_image_dims(st->zip, img_zip_path.data, &iw, &ih) && iw > 0u && ih > 0u) {
+                        if (pw == 0u && ph == 0u) {
+                            pw = iw;
+                            ph = ih;
+                        } else if (pw > 0u) {
+                            uint32_t scaled_h = ((uint32_t)ih * (uint32_t)pw + (uint32_t)iw / 2u) / (uint32_t)iw;
+                            ph = (scaled_h == 0u) ? 1u : (uint16_t)(scaled_h > 65535u ? 65535u : scaled_h);
+                        } else {
+                            uint32_t scaled_w = ((uint32_t)iw * (uint32_t)ph + (uint32_t)ih / 2u) / (uint32_t)ih;
+                            pw = (scaled_w == 0u) ? 1u : (uint16_t)(scaled_w > 65535u ? 65535u : scaled_w);
+                        }
+                    } else if (pw > 0u) {
+                        ph = pw;
+                    } else if (ph > 0u) {
+                        pw = ph;
+                    }
                 }
                 if (pw > 0u && ph > 0u && pw <= EPUB2IKB_INLINE_MAX_W && ph <= EPUB2IKB_INLINE_MAX_H) {
                     is_inline = true;

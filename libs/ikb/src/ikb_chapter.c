@@ -501,6 +501,7 @@ static ikb_err_t validate_loaded_chapter_view(const ikc_chapter_view_t *v,
     uint32_t hc_end = 0u;
     uint16_t hc_img_cursor = 0u;
     uint32_t next_nl = 0u;
+    bool have_next_nl = false;
 
     /* 16-entry QUOTE stack = 64 B on stack; deeper nesting falls back to backward scan */
     uint32_t quote_ends[16];
@@ -646,11 +647,12 @@ static ikb_err_t validate_loaded_chapter_view(const ikc_chapter_view_t *v,
             if (strict_writer_rules && sp.arg != 0u) {
                 return IKB_ERR_FORMAT;
             }
-            if (next_nl < sp.text_offset) {
+            if (!have_next_nl || next_nl < sp.text_offset) {
                 next_nl = sp.text_offset;
                 while (next_nl < text_len && text_u8[next_nl] != (uint8_t)'\n') {
                     next_nl++;
                 }
+                have_next_nl = true;
             }
             if (next_nl < sp_end) {
                 return IKB_ERR_FORMAT;

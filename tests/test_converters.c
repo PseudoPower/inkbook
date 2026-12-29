@@ -462,11 +462,97 @@ static void test_txt2ikb_multivol_and_determinism(void) {
     CHECK(run_cmd_argv(argv_empty, "") == 0);
     CHECK(run_inspect_verify(empty_ikb_path));
 
-    /* Invalid UTF-8 bytes cleanly rejected with non-zero exit code */
+    /* Invalid UTF-8 bytes cleanly rejected with non-zero exit code (even under --encoding auto & utf8) */
     const uint8_t bad_utf8[] = { 'A', 'B', 0xFFu, 0xFEu, '\n' };
     CHECK(write_disk_file(bad_txt_path, bad_utf8, sizeof(bad_utf8)));
     char *const argv_bad[] = { (char *)IKB_TXT2IKB_BIN, bad_txt_path, (char *)"-o", bad_ikb_path, NULL };
     CHECK(run_cmd_argv(argv_bad, "") != 0);
+
+    /* Real-world heading heuristics regression:
+     * - Long no-sep headings (>60B) & trailing '。' & titles starting with 内/外/中
+     * - Dialogue false positive "第一回，全军覆没。" rejected
+     * - UTF-16LE BOM pure-C decode & optional GB18030 auto-transcode via iconv */
+    {
+        char h_txt[512], h_ikb[512], u16_txt[512], u16_ikb[512];
+        (void)snprintf(h_txt, sizeof(h_txt), "%s/heuristics.txt", tmp_dir);
+        (void)snprintf(h_ikb, sizeof(h_ikb), "%s/heuristics.ikb", tmp_dir);
+        (void)snprintf(u16_txt, sizeof(u16_txt), "%s/utf16le.txt", tmp_dir);
+        (void)snprintf(u16_ikb, sizeof(u16_ikb), "%s/utf16le.ikb", tmp_dir);
+
+        const char *htext =
+            "第295章外地人不容易\n"
+            "第一回，全军覆没。\n"
+            "第628章直到失去的时候才知道珍惜。\n"
+            "第998章内鬼\n"
+            "第248章既然你这么诚心地问了，我就大发慈悲地告诉你\n"
+            "正文段落。\n"
+            "第2160章中央车站\n"
+            "到达车站。\n";
+        CHECK(write_disk_file(h_txt, htext, strlen(htext)));
+        char *const argv_h[] = { (char *)IKB_TXT2IKB_BIN, h_txt, (char *)"-o", h_ikb, NULL };
+        CHECK(run_cmd_argv(argv_h, "") == 0);
+        CHECK(run_inspect_verify(h_ikb));
+
+        CHECK(ikb_stdio_open_read(&st, h_ikb, &io) == IKB_OK);
+        CHECK(ikb_open(&br, &io, NULL) == IKB_OK);
+        CHECK(br.hdr.chapter_count == 5u);
+        CHECK(br.hdr.toc_count == 5u);
+        collected_toc_t htoc;
+        memset(&htoc, 0, sizeof(htoc));
+        CHECK(ikb_read_toc(&br, alloc, collect_toc_cb, &htoc) == IKB_OK);
+        CHECK(strcmp(htoc.titles[0], "第295章外地人不容易") == 0);
+        CHECK(strcmp(htoc.titles[1], "第628章直到失去的时候才知道珍惜。") == 0);
+        CHECK(strcmp(htoc.titles[2], "第998章内鬼") == 0);
+        CHECK(strcmp(htoc.titles[3], "第248章既然你这么诚心地问了，我就大发慈悲地告诉你") == 0);
+        CHECK(strcmp(htoc.titles[4], "第2160章中央车站") == 0);
+        ikb_stdio_close(&st);
+
+        /* UTF-16LE BOM pure-C decoding ("第一章\n正文") */
+        const uint8_t u16_bytes[] = {
+            0xFFu, 0xFEu,
+            0x2Cu, 0x7Bu, /* 第 */ 0x00u, 0x4Eu, /* 一 */ 0xE0u, 0x7Au, /* 章 */
+            0x0Au, 0x00u, /* \n */
+            0x63u, 0x6Bu, /* 正 */ 0x87u, 0x65u  /* 文 */
+        };
+        CHECK(write_disk_file(u16_txt, u16_bytes, sizeof(u16_bytes)));
+        char *const argv_u16[] = { (char *)IKB_TXT2IKB_BIN, u16_txt, (char *)"-o", u16_ikb, NULL };
+        CHECK(run_cmd_argv(argv_u16, "") == 0);
+        CHECK(run_inspect_verify(u16_ikb));
+        CHECK(ikb_stdio_open_read(&st, u16_ikb, &io) == IKB_OK);
+        CHECK(ikb_open(&br, &io, NULL) == IKB_OK);
+        CHECK(br.hdr.chapter_count == 1u && br.hdr.toc_count == 1u);
+        ikb_stdio_close(&st);
+        remove(h_txt);
+        remove(h_ikb);
+        remove(u16_txt);
+        remove(u16_ikb);
+
+#ifdef IKB_HAVE_ICONV
+        /* GB18030 auto-transcode ("第一章 测试\n你好") */
+        char gb_txt[512], gb_ikb[512];
+        (void)snprintf(gb_txt, sizeof(gb_txt), "%s/gb18030.txt", tmp_dir);
+        (void)snprintf(gb_ikb, sizeof(gb_ikb), "%s/gb18030.ikb", tmp_dir);
+        const uint8_t gb_bytes[] = {
+            0xB5u, 0xDAu, /* 第 */ 0xD2u, 0xBBu, /* 一 */ 0xD5u, 0xC2u, /* 章 */
+            0x20u,        /* space */ 0xB2u, 0xE2u, /* 测 */ 0xCAu, 0xD4u, /* 试 */
+            0x0Du, 0x0Au, /* \r\n */
+            0xC4u, 0xE3u, /* 你 */ 0xBAu, 0xC3u  /* 好 */
+        };
+        CHECK(write_disk_file(gb_txt, gb_bytes, sizeof(gb_bytes)));
+        char *const argv_gb[] = { (char *)IKB_TXT2IKB_BIN, gb_txt, (char *)"-o", gb_ikb, NULL };
+        CHECK(run_cmd_argv(argv_gb, "") == 0);
+        CHECK(run_inspect_verify(gb_ikb));
+        CHECK(ikb_stdio_open_read(&st, gb_ikb, &io) == IKB_OK);
+        CHECK(ikb_open(&br, &io, NULL) == IKB_OK);
+        CHECK(br.hdr.chapter_count == 1u && br.hdr.toc_count == 1u);
+        memset(&htoc, 0, sizeof(htoc));
+        CHECK(ikb_read_toc(&br, alloc, collect_toc_cb, &htoc) == IKB_OK);
+        CHECK(strcmp(htoc.titles[0], "第一章 测试") == 0);
+        ikb_stdio_close(&st);
+        remove(gb_txt);
+        remove(gb_ikb);
+#endif
+    }
 
     remove(ikb_raw_path);
     remove(empty_txt_path);
@@ -1220,13 +1306,18 @@ static void test_epub2ikb_epub2_ncx_missing_img_and_split(void) {
      * missing image nonexistent.png, and enough paragraphs to split into 2 chapters under --max-chapter-bytes 180! */
     const char *ch1_html =
         "<html><body>"
-        "<h1>第一部分 开头</h1>"
+        "<h1><b>第</b><b>一</b><b>部</b><b>分</b> 开头</h1>"
         "<p>容错标签：<b>粗体 <i>粗斜体</b> 纯斜体</i> 与异常实体 &#0; &#xD800; AT&T 原样保留"
-        "<a role=\"doc-noteref\" href=\"notes.html#fn_ext\">*</a>。</p>"
+        "<a role=\"doc-noteref\" href=\"notes.html#fn_ext\">*</a>。生僻字"
+        "<img width=\"15\" src=\"glyph.svg\" alt=\"\"/>Inline测试。</p>"
         "<p><img src=\"nonexistent.png\" alt=\"缺失插图占位\"></p>"
         "<h2 id=\"part2\">第二部分 拆分后锚点</h2>"
         "<p>拆分到第二物理章节后的正文段落，验证跨拆章 TOC 锚点重映射准确性。</p>"
         "</body></html>";
+
+    const char *glyph_svg =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"60pt\" height=\"61pt\" viewBox=\"0 0 60 61\"/>";
 
     const char *notes_html =
         "<html><body>"
@@ -1241,6 +1332,7 @@ static void test_epub2ikb_epub2_ncx_missing_img_and_split(void) {
     CHECK(mz_zip_writer_add_mem(&zip, "OPS/toc.ncx", toc_ncx, strlen(toc_ncx), MZ_DEFAULT_COMPRESSION));
     CHECK(mz_zip_writer_add_mem(&zip, "OPS/cover.png", icon_png, icon_len, MZ_NO_COMPRESSION));
     CHECK(mz_zip_writer_add_mem(&zip, "OPS/ch1.html", ch1_html, strlen(ch1_html), MZ_DEFAULT_COMPRESSION));
+    CHECK(mz_zip_writer_add_mem(&zip, "OPS/glyph.svg", glyph_svg, strlen(glyph_svg), MZ_DEFAULT_COMPRESSION));
     CHECK(mz_zip_writer_add_mem(&zip, "OPS/notes.html", notes_html, strlen(notes_html), MZ_DEFAULT_COMPRESSION));
     CHECK(mz_zip_writer_finalize_archive(&zip));
     (void)mz_zip_writer_end(&zip);
@@ -1272,24 +1364,30 @@ static void test_epub2ikb_epub2_ncx_missing_img_and_split(void) {
     /* Verify #part2 anchor was remapped cleanly into the split second physical chapter! */
     CHECK(toc.entries[1].chapter_index >= 1u && toc.entries[1].level == 1u);
 
-    /* Verify missing image set SOURCE_MISSING and HAS_MISSING_IMAGES */
+    /* Verify inline SVG glyph & missing block image both set SOURCE_MISSING + HAS_MISSING_IMAGES */
     ikc_reader_t cr0;
     CHECK(ikb_open_chapter(&br, 0u, &cr0) == IKB_OK);
     CHECK((cr0.hdr.flags & IKC_FLAG_HAS_MISSING_IMAGES) != 0u);
     void *owner0 = NULL;
     ikc_chapter_view_t view0;
     CHECK(ikc_load_meta_and_text(&cr0, alloc, alloc, &owner0, &view0) == IKB_OK);
-    CHECK(view0.image_count == 1u);
+    CHECK(view0.image_count == 2u);
     CHECK(view0.footnote_count == 1u);
     ikb_footnote_t efn;
     const char *efn_txt = NULL;
     CHECK(ikc_view_footnote(&view0, 0u, &efn, &efn_txt) == IKB_OK);
     CHECK(efn.str_len == strlen("跨文件尾注解析内容。")
           && memcmp(efn_txt, "跨文件尾注解析内容。", efn.str_len) == 0);
-    ikb_image_info_t mim;
+    ikb_image_info_t sim, mim;
     const char *malt = NULL;
-    CHECK(ikc_view_image(&view0, 0u, &mim, &malt) == IKB_OK);
+    CHECK(ikc_view_image(&view0, 0u, &sim, &malt) == IKB_OK);
+    CHECK(sim.pixel_fmt == IKB_PIX_NONE);
+    CHECK((sim.flags & (IKB_IMG_FLAG_IS_INLINE | IKB_IMG_FLAG_SOURCE_MISSING))
+          == (IKB_IMG_FLAG_IS_INLINE | IKB_IMG_FLAG_SOURCE_MISSING));
+    CHECK(sim.orig_w == 60u && sim.orig_h == 61u);
+    CHECK(ikc_view_image(&view0, 1u, &mim, &malt) == IKB_OK);
     CHECK(mim.pixel_fmt == IKB_PIX_NONE);
+    CHECK((mim.flags & IKB_IMG_FLAG_IS_INLINE) == 0u);
     CHECK((mim.flags & IKB_IMG_FLAG_SOURCE_MISSING) != 0u);
     alloc->free(alloc->ctx, owner0);
 

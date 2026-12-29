@@ -6,6 +6,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef IKB_HAVE_ICONV
+#include <iconv.h>
+#endif
 
 #include "ikb/ikb_book.h"
 #include "ikb/ikb_chapter.h"
@@ -197,6 +200,244 @@ static uint8_t *slurp_file(const char *path, size_t *out_size) {
     return buf;
 }
 
+static bool is_strict_utf8_buf(const uint8_t *raw, size_t len) {
+    size_t pos = 0u;
+    if (len >= 3u && raw[0] == 0xEFu && raw[1] == 0xBBu && raw[2] == 0xBFu) {
+        pos = 3u;
+    }
+    while (pos < len) {
+        uint32_t cp = 0u;
+        size_t adv = utf8_decode_strict(raw + pos, len - pos, &cp);
+        if (adv == 0u) {
+            return false;
+        }
+        pos += adv;
+    }
+    return true;
+}
+
+static bool decode_utf16_bom_to_utf8(const uint8_t *raw, size_t raw_len, bool little_endian,
+                                     str_buf_t *out_utf8) {
+    memset(out_utf8, 0, sizeof(*out_utf8));
+    if ((raw_len & 1u) != 0u) {
+        return false;
+    }
+    size_t pos = 0u;
+    if (raw_len >= 2u
+        && ((little_endian && raw[0] == 0xFFu && raw[1] == 0xFEu)
+            || (!little_endian && raw[0] == 0xFEu && raw[1] == 0xFFu))) {
+        pos = 2u;
+    }
+
+    while (pos + 1u < raw_len) {
+        uint16_t u1 = little_endian
+                    ? (uint16_t)((uint16_t)raw[pos] | ((uint16_t)raw[pos + 1u] << 8))
+                    : (uint16_t)(((uint16_t)raw[pos] << 8) | (uint16_t)raw[pos + 1u]);
+        pos += 2u;
+
+        uint32_t cp = (uint32_t)u1;
+        if (u1 >= 0xD800u && u1 <= 0xDBFFu) {
+            if (pos + 1u >= raw_len) {
+                sb_free(out_utf8);
+                return false;
+            }
+            uint16_t u2 = little_endian
+                        ? (uint16_t)((uint16_t)raw[pos] | ((uint16_t)raw[pos + 1u] << 8))
+                        : (uint16_t)(((uint16_t)raw[pos] << 8) | (uint16_t)raw[pos + 1u]);
+            if (u2 < 0xDC00u || u2 > 0xDFFFu) {
+                sb_free(out_utf8);
+                return false;
+            }
+            pos += 2u;
+            cp = 0x10000u + ((((uint32_t)u1 - 0xD800u) << 10) | ((uint32_t)u2 - 0xDC00u));
+        } else if (u1 >= 0xDC00u && u1 <= 0xDFFFu) {
+            sb_free(out_utf8);
+            return false;
+        }
+        if (!sb_append_utf8_cp(out_utf8, cp)) {
+            sb_free(out_utf8);
+            return false;
+        }
+    }
+    return true;
+}
+
+#ifdef IKB_HAVE_ICONV
+static bool transcode_with_iconv_to_utf8(uint8_t *raw, size_t raw_len, const char *from_enc,
+                                         str_buf_t *out_utf8) {
+    memset(out_utf8, 0, sizeof(*out_utf8));
+    iconv_t cd = iconv_open("UTF-8", from_enc);
+    if (cd == (iconv_t)-1) {
+        return false;
+    }
+
+    size_t cap = (raw_len > 64u) ? (raw_len * 2u + 64u) : 256u;
+    char *dst = (char *)malloc(cap);
+    if (dst == NULL) {
+        (void)iconv_close(cd);
+        return false;
+    }
+
+    char *in_p     = (char *)raw;
+    size_t in_left = raw_len;
+    size_t out_off = 0u;
+
+    while (in_left > 0u) {
+        char *out_p     = dst + out_off;
+        size_t out_left = cap - out_off;
+        size_t r = iconv(cd, &in_p, &in_left, &out_p, &out_left);
+        out_off = (size_t)(out_p - dst);
+        if (r != (size_t)-1) {
+            break;
+        }
+        if (errno == E2BIG) {
+            if (cap > SIZE_MAX / 2u) {
+                free(dst);
+                (void)iconv_close(cd);
+                return false;
+            }
+            size_t ncap = cap * 2u;
+            char *ndst = (char *)realloc(dst, ncap);
+            if (ndst == NULL) {
+                free(dst);
+                (void)iconv_close(cd);
+                return false;
+            }
+            dst = ndst;
+            cap = ncap;
+            continue;
+        }
+        free(dst);
+        (void)iconv_close(cd);
+        return false;
+    }
+
+    /* Flush any final shift state */
+    for (;;) {
+        char *out_p     = dst + out_off;
+        size_t out_left = cap - out_off;
+        size_t r = iconv(cd, NULL, NULL, &out_p, &out_left);
+        out_off = (size_t)(out_p - dst);
+        if (r != (size_t)-1) {
+            break;
+        }
+        if (errno == E2BIG && cap <= SIZE_MAX / 2u) {
+            size_t ncap = cap * 2u;
+            char *ndst = (char *)realloc(dst, ncap);
+            if (ndst == NULL) {
+                free(dst);
+                (void)iconv_close(cd);
+                return false;
+            }
+            dst = ndst;
+            cap = ncap;
+            continue;
+        }
+        free(dst);
+        (void)iconv_close(cd);
+        return false;
+    }
+
+    (void)iconv_close(cd);
+    out_utf8->data = dst;
+    out_utf8->len  = out_off;
+    out_utf8->cap  = cap;
+    return true;
+}
+#endif
+
+static bool decode_txt_encoding_to_utf8(uint8_t *raw, size_t raw_len, const char *enc_opt,
+                                        const uint8_t **out_utf8_ptr, size_t *out_utf8_len,
+                                        str_buf_t *owned_utf8) {
+    memset(owned_utf8, 0, sizeof(*owned_utf8));
+    bool is_auto = (enc_opt == NULL || strcmp(enc_opt, "auto") == 0);
+
+    if (is_auto) {
+        if (raw_len >= 2u && raw[0] == 0xFFu && raw[1] == 0xFEu) {
+            if (decode_utf16_bom_to_utf8(raw, raw_len, true, owned_utf8)) {
+                *out_utf8_ptr = (const uint8_t *)owned_utf8->data;
+                *out_utf8_len = owned_utf8->len;
+                return true;
+            }
+            fprintf(stderr, "error: invalid UTF-16LE sequence\n");
+            return false;
+        }
+        if (raw_len >= 2u && raw[0] == 0xFEu && raw[1] == 0xFFu) {
+            if (decode_utf16_bom_to_utf8(raw, raw_len, false, owned_utf8)) {
+                *out_utf8_ptr = (const uint8_t *)owned_utf8->data;
+                *out_utf8_len = owned_utf8->len;
+                return true;
+            }
+            fprintf(stderr, "error: invalid UTF-16BE sequence\n");
+            return false;
+        }
+        if (is_strict_utf8_buf(raw, raw_len)) {
+            *out_utf8_ptr = raw;
+            *out_utf8_len = raw_len;
+            return true;
+        }
+#ifdef IKB_HAVE_ICONV
+        if (transcode_with_iconv_to_utf8(raw, raw_len, "GB18030", owned_utf8)
+            && is_strict_utf8_buf((const uint8_t *)owned_utf8->data, owned_utf8->len)) {
+            *out_utf8_ptr = (const uint8_t *)owned_utf8->data;
+            *out_utf8_len = owned_utf8->len;
+            return true;
+        }
+        sb_free(owned_utf8);
+        fprintf(stderr, "error: input is neither valid UTF-8/UTF-16 nor valid GB18030\n");
+        return false;
+#else
+        *out_utf8_ptr = raw;
+        *out_utf8_len = raw_len;
+        return true;
+#endif
+    }
+
+    if (strcmp(enc_opt, "utf8") == 0 || strcmp(enc_opt, "utf-8") == 0) {
+        *out_utf8_ptr = raw;
+        *out_utf8_len = raw_len;
+        return true;
+    }
+    if (strcmp(enc_opt, "utf16le") == 0 || strcmp(enc_opt, "utf-16le") == 0) {
+        if (!decode_utf16_bom_to_utf8(raw, raw_len, true, owned_utf8)) {
+            fprintf(stderr, "error: invalid UTF-16LE input\n");
+            return false;
+        }
+        *out_utf8_ptr = (const uint8_t *)owned_utf8->data;
+        *out_utf8_len = owned_utf8->len;
+        return true;
+    }
+    if (strcmp(enc_opt, "utf16be") == 0 || strcmp(enc_opt, "utf-16be") == 0) {
+        if (!decode_utf16_bom_to_utf8(raw, raw_len, false, owned_utf8)) {
+            fprintf(stderr, "error: invalid UTF-16BE input\n");
+            return false;
+        }
+        *out_utf8_ptr = (const uint8_t *)owned_utf8->data;
+        *out_utf8_len = owned_utf8->len;
+        return true;
+    }
+
+#ifdef IKB_HAVE_ICONV
+    const char *ic_name = enc_opt;
+    if (strcmp(enc_opt, "gb18030") == 0) ic_name = "GB18030";
+    else if (strcmp(enc_opt, "gbk") == 0) ic_name = "GBK";
+    else if (strcmp(enc_opt, "big5") == 0) ic_name = "BIG5";
+
+    if (!transcode_with_iconv_to_utf8(raw, raw_len, ic_name, owned_utf8)
+        || !is_strict_utf8_buf((const uint8_t *)owned_utf8->data, owned_utf8->len)) {
+        sb_free(owned_utf8);
+        fprintf(stderr, "error: failed to convert input using encoding '%s'\n", enc_opt);
+        return false;
+    }
+    *out_utf8_ptr = (const uint8_t *)owned_utf8->data;
+    *out_utf8_len = owned_utf8->len;
+    return true;
+#else
+    fprintf(stderr, "error: --encoding '%s' requires iconv support on this platform\n", enc_opt);
+    return false;
+#endif
+}
+
 /* Normalize whole input buffer into '\n'-separated UTF-8 text:
  * - Strip leading UTF-8 BOM
  * - Normalize "\r\n", "\r", and U+2029 to "\n"
@@ -334,6 +575,8 @@ static bool is_cjk_numeral_cp(uint32_t cp) {
 static bool is_heading_sep_cp(uint32_t cp) {
     return cp == 0x20u || cp == 0xA0u || cp == 0x3000u
         || cp == (uint32_t)':' || cp == 0xFF1Au   /* : ： */
+        || cp == (uint32_t)'!' || cp == 0xFF01u   /* ! ！ */
+        || cp == (uint32_t)'?' || cp == 0xFF1Fu   /* ? ？ */
         || cp == (uint32_t)'-' || cp == 0x2014u   /* - — */
         || cp == (uint32_t)'.' || cp == 0x3001u   /* . 、 */
         || cp == 0x00B7u       || cp == 0x30FBu   /* · ・ */
@@ -343,7 +586,14 @@ static bool is_heading_sep_cp(uint32_t cp) {
         || cp == 0x300Au       || cp == 0x300Cu;  /* 《 「 */
 }
 
-static bool slice_contains_cjk_sentence_stop(const char *s, size_t len) {
+static bool slice_ends_with_cjk_period(const char *s, size_t len) {
+    return len >= 3u
+        && (uint8_t)s[len - 3u] == 0xE3u
+        && (uint8_t)s[len - 2u] == 0x80u
+        && (uint8_t)s[len - 1u] == 0x82u; /* U+3002 。 */
+}
+
+static bool slice_has_interior_sentence_stop(const char *s, size_t len) {
     size_t pos = 0u;
     while (pos < len) {
         uint32_t cp = 0u;
@@ -351,7 +601,8 @@ static bool slice_contains_cjk_sentence_stop(const char *s, size_t len) {
         if (adv == 0u) {
             break;
         }
-        if (cp == 0x3002u /* 。 */ || cp == 0xFF1Bu /* ； */) {
+        /* Reject semicolon anywhere, or period '。' strictly before the end of the line */
+        if (cp == 0xFF1Bu /* ； */ || (cp == 0x3002u /* 。 */ && pos + adv < len)) {
             return true;
         }
         pos += adv;
@@ -359,11 +610,26 @@ static bool slice_contains_cjk_sentence_stop(const char *s, size_t len) {
     return false;
 }
 
-static bool is_prose_particle_after_unit(uint32_t cp) {
-    /* Guard against prose phrases like "第一章的内容...", "第二节课..." */
-    return cp == 0x7684u /* 的 */ || cp == 0x8BFEu /* 课 */
-        || cp == 0x91CCu /* 里 */ || cp == 0x4E2Du /* 中 */
-        || cp == 0x5185u /* 内 */ || cp == 0x5916u /* 外 */;
+static bool is_prose_particle_after_unit(const char *after_ptr, size_t rem_len, uint32_t cp) {
+    /* Always block "第一章的..." / "第二节课..." */
+    if (cp == 0x7684u /* 的 */ || cp == 0x8BFEu /* 课 */) {
+        return true;
+    }
+    /* For postpositions (里/中/内/外), only treat as prose if followed by EOF/的/，/。/、,
+     * so chapter titles starting with nouns like "内鬼" / "外地人" / "中央车站" are preserved! */
+    if (cp == 0x91CCu /* 里 */ || cp == 0x4E2Du /* 中 */
+        || cp == 0x5185u /* 内 */ || cp == 0x5916u /* 外 */) {
+        size_t adv = utf8_decode_strict((const uint8_t *)after_ptr, rem_len, &cp);
+        if (adv == 0u || adv == rem_len) {
+            return true;
+        }
+        uint32_t ncp = 0u;
+        if (utf8_decode_strict((const uint8_t *)after_ptr + adv, rem_len - adv, &ncp) > 0u) {
+            return ncp == 0x7684u /* 的 */ || ncp == 0xFF0Cu /* ， */
+                || ncp == 0x3002u /* 。 */ || ncp == 0x3001u /* 、 */;
+        }
+    }
+    return false;
 }
 
 static bool ascii_istarts_with(const char *s, size_t len, const char *kw, size_t *out_kw_len) {
@@ -524,13 +790,22 @@ static txt_heading_kind_t detect_txt_heading(const char *raw_line, size_t raw_le
                     uint32_t rcp = 0u;
                     size_t radv = utf8_decode_strict((const uint8_t *)s + after, len - after, &rcp);
                     if (radv > 0u) {
+                        bool comma_period_dialogue =
+                            (rcp == (uint32_t)',' || rcp == 0xFF0Cu /* ， */
+                             || rcp == (uint32_t)'.' || rcp == 0x3002u /* 。 */)
+                            && slice_ends_with_cjk_period(s, len);
+                        if (comma_period_dialogue) {
+                            return TXT_HDG_NONE;
+                        }
+                        if (slice_has_interior_sentence_stop(s + after, len - after)) {
+                            return TXT_HDG_NONE;
+                        }
                         if (is_heading_sep_cp(rcp)) {
                             return hkind;
                         }
                         if (!require_sep
-                            && len <= 60u
-                            && !is_prose_particle_after_unit(rcp)
-                            && !slice_contains_cjk_sentence_stop(s + after, len - after)) {
+                            && len <= 108u
+                            && !is_prose_particle_after_unit(s + after, len - after, rcp)) {
                             return hkind;
                         }
                     }
@@ -568,7 +843,7 @@ static txt_heading_kind_t detect_txt_heading(const char *raw_line, size_t raw_le
         if (radv > 0u) {
             if (is_heading_sep_cp(rcp)
                 || ((is_cjk_numeral_cp(rcp) || rcp == 0x7BC7u /* 篇 */ || rcp == 0x4E4Bu /* 之 */)
-                    && !slice_contains_cjk_sentence_stop(s + 6u, len - 6u))) {
+                    && !slice_has_interior_sentence_stop(s + 6u, len - 6u))) {
                 return TXT_HDG_CHAPTER;
             }
         }
@@ -948,6 +1223,7 @@ static void print_usage(const char *prog) {
         "  --lang <LANG>               BCP-47 language tag (e.g. zh-CN, en)\n"
         "  --book-id <ID>              Stable book identifier\n"
         "  --max-chapter-bytes <BYTES> Split oversize chapters on paragraph boundaries (default %u, 0=disable)\n"
+        "  --encoding <ENC>            Input encoding: auto|utf8|gb18030|gbk|utf16le|utf16be (default auto)\n"
         "  --raw-text                  Store chapter text uncompressed (IKB_CODEC_RAW)\n"
         "  --keep-blank-lines          Preserve blank lines inside chapters instead of collapsing\n"
         "  --timestamp <UNIX_SEC>      Write CREATED_AT timestamp (overridden by SOURCE_DATE_EPOCH)\n",
@@ -960,6 +1236,7 @@ int main(int argc, char **argv) {
     const char *opt_title   = NULL;
     const char *opt_lang    = NULL;
     const char *opt_book_id = NULL;
+    const char *opt_enc     = "auto";
     const char **authors    = (const char **)calloc((size_t)argc + 1u, sizeof(const char *));
     size_t author_count     = 0u;
 
@@ -991,6 +1268,8 @@ int main(int argc, char **argv) {
                 free(authors);
                 return 2;
             }
+        } else if (strcmp(a, "--encoding") == 0 && i + 1 < argc) {
+            opt_enc = argv[++i];
         } else if (strcmp(a, "--raw-text") == 0) {
             raw_text = true;
         } else if (strcmp(a, "--keep-blank-lines") == 0) {
@@ -1093,17 +1372,28 @@ int main(int argc, char **argv) {
         goto cleanup;
     }
 
-    /* 2. Slurp & normalize TXT */
+    /* 2. Slurp, transcode if needed (UTF-16 BOM / GB18030), & normalize TXT */
     raw_file = slurp_file(input_path, &raw_size);
     if (raw_file == NULL) {
         fprintf(stderr, "error: cannot read '%s': %s\n", input_path, strerror(errno));
         goto cleanup;
     }
-    if (!normalize_txt_stream(raw_file, raw_size, &norm_sb)) {
+    const uint8_t *utf8_in_ptr = NULL;
+    size_t utf8_in_len         = 0u;
+    str_buf_t transcoded_sb;
+    memset(&transcoded_sb, 0, sizeof(transcoded_sb));
+    if (!decode_txt_encoding_to_utf8(raw_file, raw_size, opt_enc, &utf8_in_ptr, &utf8_in_len, &transcoded_sb)) {
+        free(raw_file);
+        raw_file = NULL;
         goto cleanup;
     }
+    bool norm_ok = normalize_txt_stream(utf8_in_ptr, utf8_in_len, &norm_sb);
+    sb_free(&transcoded_sb);
     free(raw_file);
     raw_file = NULL;
+    if (!norm_ok) {
+        goto cleanup;
+    }
 
     /* 3. Split into lines and classify headings */
     bool has_volume  = false;

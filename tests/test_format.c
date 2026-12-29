@@ -627,6 +627,47 @@ static void test_ikc_roundtrip_and_views(void) {
 
     alloc->free(alloc->ctx, jowner);
     ikb_grow_io_free(&gj);
+
+    /* Regression: inline span starting at byte offset 0 of a chapter (both pass and '\n' crossing reject!) */
+    {
+        const char *zero_text = "加粗标题\n第二段正文内容";
+        const ikb_span_t zspans_ok[2] = {
+            { 0u, (uint32_t)strlen("加粗标题"), IKB_SPAN_HEADING, 2u, 0u },
+            { 0u, (uint32_t)strlen("加粗标题"), IKB_SPAN_BOLD,    0u, 0u }
+        };
+        ikc_build_meta_t zmeta;
+        memset(&zmeta, 0, sizeof(zmeta));
+        zmeta.chapter_uid = 1001u;
+        zmeta.text_codec  = IKB_CODEC_RAW;
+        zmeta.text        = zero_text;
+        zmeta.text_size   = (uint32_t)strlen(zero_text);
+        zmeta.spans       = zspans_ok;
+        zmeta.span_count  = 2u;
+
+        ikb_grow_io_t gz;
+        ikb_io_t zdst;
+        ikb_grow_io_init(&gz, false, &zdst);
+        ikc_header_t zhdr;
+        CHECK(ikc_write(&zdst, &zmeta, NULL, NULL, alloc, &zhdr) == IKB_OK);
+
+        ikc_reader_t zcr;
+        CHECK(ikc_open(&zcr, &zdst, NULL) == IKB_OK);
+        void *zowner = NULL;
+        ikc_chapter_view_t zview;
+        CHECK(ikc_load_meta_and_text(&zcr, alloc, alloc, &zowner, &zview) == IKB_OK);
+        ikb_span_t zsp;
+        CHECK(ikc_view_span(&zview, 1u, &zsp) == IKB_OK && zsp.text_offset == 0u && zsp.kind == IKB_SPAN_BOLD);
+        alloc->free(alloc->ctx, zowner);
+        ikb_grow_io_free(&gz);
+
+        /* Crossing '\n' at offset 0 MUST still be rejected with IKB_ERR_FORMAT */
+        const ikb_span_t zspan_bad = { 0u, (uint32_t)strlen(zero_text), IKB_SPAN_BOLD, 0u, 0u };
+        zmeta.spans      = &zspan_bad;
+        zmeta.span_count = 1u;
+        ikb_grow_io_init(&gz, false, &zdst);
+        CHECK(ikc_write(&zdst, &zmeta, NULL, NULL, alloc, &zhdr) == IKB_ERR_FORMAT);
+        ikb_grow_io_free(&gz);
+    }
 }
 
 /* -------------------------------------------------------------------------

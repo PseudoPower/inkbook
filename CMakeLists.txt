@@ -206,9 +206,14 @@ if(IKB_BUILD_TOOLS)
     target_compile_definitions(ikb-merge PRIVATE _POSIX_C_SOURCE=200809L)
     target_compile_options(ikb-merge PRIVATE ${IKB_STRICT_WARN_FLAGS})
 
-    # Zero third_party dependency: links ONLY ikb_port
+    # Zero third_party dependency: links ONLY ikb_port (plus optional OS POSIX iconv for GB18030/GBK TXT)
+    find_package(Iconv QUIET)
     add_executable(txt2ikb tools/txt2ikb.c)
     target_link_libraries(txt2ikb PRIVATE ikb_port)
+    if(Iconv_FOUND)
+        target_link_libraries(txt2ikb PRIVATE Iconv::Iconv)
+        target_compile_definitions(txt2ikb PRIVATE IKB_HAVE_ICONV=1)
+    endif()
     target_compile_definitions(txt2ikb PRIVATE _POSIX_C_SOURCE=200809L)
     target_compile_options(txt2ikb PRIVATE ${IKB_STRICT_WARN_FLAGS})
 
@@ -315,6 +320,9 @@ if(IKB_BUILD_TESTS)
             IKB_EPUB2IKB_BIN="$<TARGET_FILE:epub2ikb>"
             IKB_INSPECT_BIN="$<TARGET_FILE:ikb-inspect>"
         )
+        if(Iconv_FOUND)
+            target_compile_definitions(test_converters PRIVATE IKB_HAVE_ICONV=1)
+        endif()
         target_compile_options(test_converters PRIVATE ${IKB_STRICT_WARN_FLAGS})
         add_test(NAME test_converters COMMAND test_converters)
     endif()

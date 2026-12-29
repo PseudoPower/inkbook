@@ -133,7 +133,7 @@ cmake --build build-fuzz -j
     --max-chapter-bytes 524288
 ```
 
-常用参数：`--book-id <ID>`、`--raw-text`（正文不压缩，适合超低延迟直接映射）、`--keep-blank-lines`（保留章内空行）、`--timestamp <UNIX_SEC>`。
+常用参数：`--book-id <ID>`、`--encoding <auto|utf8|gb18030|gbk|utf16le|utf16be>`（默认 `auto` 自动检测 UTF-8 / UTF-16 BOM / GB18030）、`--raw-text`（正文不压缩，适合超低延迟直接映射）、`--keep-blank-lines`（保留章内空行）、`--timestamp <UNIX_SEC>`。
 
 ### 2. `epub2ikb` — EPUB 电子书转 `.ikb`
 
