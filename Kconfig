@@ -1,0 +1,10 @@
+menu "InkBook"
+
+    config INKBOOK_WITH_READER
+        bool "Build libreader horizontal layout and rasterizer engine"
+        default y
+        help
+            Compile libs/reader alongside libs/ikb. Disable if only .ikb/.ikc
+            container reading, writing, or zero-transcode merging is needed.
+
+endmenu
