@@ -1,8 +1,8 @@
-# InkBook (`inkbook`) 系统设计与格式规范 v1.0（草案 r4 / 冻结候选）
+# InkBook (`inkbook`) 系统设计与格式规范 v1.0（正式冻结版 / r4）
 
 > **项目定位**：面向 **MCU / 墨水屏（E-Ink）阅读器** 的纯 C11 开源电子书技术栈，包含零依赖二进制格式库（`libikb`）、零依赖横排阅读排版与软光栅引擎（`libreader`）、默认参考阅读器（`ikb-render` CLI 与 SDL2 桌面仿真阅读器 `ikb-reader`）以及纯 C 转换/打包工具链。
 
-> **修订说明**：r4 依据 [design-r3-review.md](design-r3-review.md) 完成三轮修订（含对 libweread 源码的核对）；特定在线服务集成细节见 [integration-weread.md](integration-weread.md)，主规范保持通用中立。变更摘要与待决问题见 [§12](#12-修订记录与待决问题)。
+> **状态**：**v1.0 已于 2026-12-29 正式拍板冻结**（基于 r4，依据 [design-r3-review.md](design-r3-review.md) 完成三轮评审与修订）；分阶段实施计划见 [implementation-plan.md](implementation-plan.md)，特定在线服务集成细节见 [integration-weread.md](integration-weread.md)。变更摘要见 [§12](#12-修订记录与待决问题)。
 
 ---
 
@@ -432,7 +432,7 @@ Offset (relative to IKC1 start = 0)
    $$\text{ext\_utf16}(p) = \text{utf16}(p) - \left|\{\, i : \text{Images}[i].\text{text\_offset} < p \,\}\right|$$
 
    由于规则 7 保证除 `U+FFFC` 外全部映射等长，该公式对源文本流精确成立。外部服务自身的计数口径是否与源文本流一致，由集成方核对（如 [integration-weread.md](integration-weread.md) §4）。
-9. **默认可忽略码点**：读端必须把 `U+200B..U+200F`、`U+2060..U+2064`、`U+FEFF`、`U+FE00..U+FE0F`（变体选择符）以及未在断点处断开的 `U+00AD` 按零宽处理（不测宽、不绘制、不显示缺字方框）；`U+200D` 在 v1 中同样零宽且不做 ZWJ 组合。`TEXT_VERBATIM` 文本会保留这些码点，读端不得依赖写端剥离它们。
+9. **默认可忽略码点**：读端必须把 `U+200B..U+200F`、`U+2060..U+2064`、`U+FEFF`、`U+FE00..U+FE0F`（变体选择符）以及未在断点处断开的 `U+00AD` 按零宽处理（不测宽、不绘制、不显示缺字方框）；`U+200D` 在 v1 中同样零宽且不做 ZWJ 组合。`TEXT_VERBATIM` 文本会保留这些码点，读端不得依赖写端剥离它们。**仅含默认可忽略码点的段落（例如 `\r\n\r\n` 等长替换后产生的 `U+200B` 段）在排版上视同空段落**；段首已有缩进检测与段末孤字计数同样跳过默认可忽略码点。
 
 ---
 
@@ -748,8 +748,13 @@ ikb_err_t ikb_open(ikb_reader_t *r, const ikb_io_t *io, const ikb_limits_t *limi
 /* 校验并遍历 Metadata / TOC（Level 2），两种模式：
  * - scratch_alloc != NULL：整段读入临时缓冲，先验 CRC 再回调，结束即释放；
  * - scratch_alloc == NULL：两遍流式（第一遍用 256 B 栈上块计算 CRC，第二遍逐条 read_at 回调），
- *   零堆、栈 < 512 B；字符串值经 256 B 栈缓冲交付，超长时在 UTF-8 边界截断并置回调结构中的 truncated 标志。
- * 回调中的字符串切片均不以 '\0' 结尾。 */
+ *   零堆、栈 < 512 B；字符串值经 256 B 栈缓冲交付，超长时在 UTF-8 边界截断并置 truncated = true。
+ * 回调中的字符串切片均不以 '\0' 结尾，slice_len 为实际交付字节数，total_len 为磁盘原始长度。 */
+typedef bool (*ikb_meta_cb)(uint16_t tag, const uint8_t *val, uint16_t slice_len,
+                            uint16_t total_len, bool truncated, void *ctx);
+typedef bool (*ikb_toc_cb)(uint32_t toc_index, const ikb_toc_entry_t *entry,
+                           const char *title, uint16_t slice_len, bool truncated, void *ctx);
+
 ikb_err_t ikb_read_meta(const ikb_reader_t *r, const ikb_alloc_t *scratch_alloc,
                         ikb_meta_cb cb, void *ctx);
 ikb_err_t ikb_read_toc(const ikb_reader_t *r, const ikb_alloc_t *scratch_alloc,
@@ -1047,7 +1052,7 @@ ikb-reader book.ikb --font MiSans.ttf --size 28 --width 684 --height 1216 --scal
 
 | 工具 | 外部依赖 | 核心能力 |
 |---|---|---|
-| `ikb-inspect` | 零依赖 | 解析并打印 `.ikb`/`.ikc` Header、Metadata TLV、多级 TOC、Chapter Index（含缺章）、每图格式/压缩率；`--verify` 执行全量 4 级 CRC、规范布局、flags 一致性、Span/插图规则、镜像一致性与 UID 唯一性（`ikb_verify_index_uids`）校验 |
+| `ikb-inspect` | 零依赖 | 解析并打印 `.ikb`/`.ikc` Header、Metadata TLV、多级 TOC、Chapter Index（含缺章）、每图格式/压缩率；`--verify` 执行全量 4 级 CRC、规范布局、flags 一致性、Span/插图规则、镜像一致性与 UID 唯一性（`ikb_verify_index_uids`）校验；`--extract <dir>` 将正文与插图解包到目录（原生灰度图导出为 `.pgm`，直通图导出为 `.jpg`/`.png`） |
 | `ikb-merge` | 零依赖 | `--pack` 将多份 `.ikc` + 目录/元数据/封面零转码拼成 `.ikb`（`--missing <uid>[:size]` 写缺章占位，`--verify-all` 校验全部图片 CRC）；`--split` 从 `.ikb` 零转码拆出全部 `.ikc` |
 | `txt2ikb` | 零依赖 | UTF-8 TXT 章节启发式识别、段落规范化（空行折叠，§4.5）、默认 `512 KiB` 段落边界拆章（`--max-chapter-bytes` 可配）、LZ4 压缩输出 `.ikb` |
 | `epub2ikb` | 仅 `third_party/` 单头文件 | `miniz` 解包 EPUB → 自研流式 XHTML 状态机提取 `Spans`/`Footnotes`/`Images`（插入 `U+FFFC`、`<br/>` 转 `U+2028`）→ `stb_image`/`stb_image_resize2` 下采样转 `I4`（`--image-width`、`--dither none\|bayer\|fs`，默认 `none`）+ `min(LZ4, PackBits, RAW)` → 输出 `.ikb` |

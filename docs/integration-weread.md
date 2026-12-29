@@ -8,11 +8,11 @@
 
 ---
 
-## 0. 待确认的决策
+## 0. 已拍板的关键决策
 
-以下三项需要负责人拍板，本文先按“建议默认”编写：
+以下三项已于 2026-12-29 拍板确认采用默认方案：
 
-| ID | 决策 | 建议默认 | 备选 |
+| ID | 决策 | 已确认方案 | 备选（未采用） |
 |---|---|---|---|
 | D1 | `.wrz` 与 `cache/img/` 在展开为 `.ikc` 后是否保留 | **保留 `.wrz`**，作为重新展开的唯一数据源（格式升级、补图、转换器修复时使用）；`cache/img/` 不主动删除，交给账号图片缓存的 LRU 淘汰 | 展开成功后删除 `.wrz`，省空间，但缺图无法修复、格式升级只能重新联网下载 |
 | D2 | `.wrz → .ikc` 展开代码放在哪里 | **libweread 内的可选模块**：`src/ikc/wr_ikc.c`，由编译开关 `WR_WITH_IKB` 控制（CMake option + Kconfig），开启时依赖 inkbook `libs/ikb`；关闭时 libweread 行为不变 | 放在 `weread-firmware` 侧做适配层，libweread 完全不感知 inkbook |
@@ -216,15 +216,13 @@ WeRead 服务端通过 `POST /book/read` 同步章内阅读位置，`chapter_off
 
 ---
 
-## 8. 待核对事项
+## 8. `weread-firmware` 现状核对记录
 
-以下说法来自 `weread-firmware`，该仓库不在本次核对范围内，**尚未验证**，实施前需要确认：
+以下涉及 `weread-firmware` 的实现事实已对照本地仓库源码核实：
 
-- `main/business/weread/weread_reading.cc` 已验证纯文本章的 UTF-16 换算（`\n` 计 1、图片不计入）；
-- 旧 `.wrc` 流程开章时一次性解码最多 32 张图；
-- 旧 `RichCollector` 会拼接 `[注1]` 字面串，带来额外偏移误差；
-- 现有 `DecodeImageToL8(blob, blob_len, want_w, want_h, ...)` 支持渐进式 JPEG 与流式降采样；
-- `PreRenderWorker` 后台预渲染、`WeReadPerf` 性能统计可直接复用；
-- 内置 25/30 px 点阵字库与 SD 卡 `.ef` 字库的现状。
-
-另外，§0 的 D1–D3 三项决策待负责人确认。
+- `main/business/weread/weread_reading.cc`：`ToClientOffset` / `ToLocalOffset` 已实现纯文本 UTF-16 换算（`\n` 计 1、图片不计入），注意现有 `NormalizeText()` 会把连续换行折叠为单 `\n`，因此 §4.3 必须在 M4 用真书与服务端核对 `\n\n` 口径；
+- `main/business/weread/weread_service.cc`：旧 `.wrc` 流程开章阶段 `DecodeChapterImages` 一次性解码最多 32 张图（`kMaxDecodedChapterImages = 32`）；
+- `main/business/weread/weread_reading.cc`：旧 `RichCollector` 会向 `chapter.text` 拼接 `[注N]` 字面串；
+- `main/infra/image/image_decode.h` 与 `progressive_jpeg.cc`：现有 `DecodeImageToL8(blob, blob_len, max_w, max_h, ...)` 已支持渐进式 JPEG 与降采样；
+- `main/ui/apps/weread/weread_screen.cc`：`PreRenderWorker` 后台预渲染与 `WeReadPerf` 性能埋点可直接复用；
+- `docs/weread-470.md`：内置 `25px`/`30px` 点阵字库、SD 卡 `fonts/*.ef` 与 `fonts_ttf/*.ttf` 均已就绪。
