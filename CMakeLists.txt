@@ -131,6 +131,41 @@ if(IKB_BUILD_APPS)
     target_link_libraries(ikb-render PRIVATE reader_app_adapters)
     target_compile_definitions(ikb-render PRIVATE _POSIX_C_SOURCE=200809L)
     target_compile_options(ikb-render PRIVATE ${IKB_STRICT_WARN_FLAGS})
+
+    # Optional SDL2 desktop E-Ink simulator (design.md §2.3, §9.2)
+    find_package(SDL2 QUIET)
+    if(NOT SDL2_FOUND)
+        find_package(PkgConfig QUIET)
+        if(PkgConfig_FOUND)
+            pkg_check_modules(SDL2 QUIET sdl2)
+        endif()
+    endif()
+
+    if(SDL2_FOUND)
+        add_executable(ikb-reader apps/reader/main_sdl.c)
+        target_link_libraries(ikb-reader PRIVATE reader_app_adapters)
+        if(TARGET SDL2::SDL2main)
+            target_link_libraries(ikb-reader PRIVATE SDL2::SDL2main)
+        endif()
+        if(TARGET SDL2::SDL2)
+            target_link_libraries(ikb-reader PRIVATE SDL2::SDL2)
+        else()
+            target_include_directories(ikb-reader SYSTEM PRIVATE ${SDL2_INCLUDE_DIRS})
+            foreach(_sdl_inc IN LISTS SDL2_INCLUDE_DIRS)
+                if(EXISTS "${_sdl_inc}/SDL2/SDL.h")
+                    target_include_directories(ikb-reader SYSTEM PRIVATE "${_sdl_inc}/SDL2")
+                endif()
+            endforeach()
+            if(SDL2_LIBRARY_DIRS)
+                target_link_directories(ikb-reader PRIVATE ${SDL2_LIBRARY_DIRS})
+            endif()
+            target_link_libraries(ikb-reader PRIVATE ${SDL2_LIBRARIES})
+        endif()
+        target_compile_definitions(ikb-reader PRIVATE _POSIX_C_SOURCE=200809L)
+        target_compile_options(ikb-reader PRIVATE ${IKB_STRICT_WARN_FLAGS})
+    else()
+        message(STATUS "SDL2 not found; skipping ikb-reader window binary")
+    endif()
 endif()
 
 # Third-party ZIP + image decoder translation unit (used ONLY by epub2ikb & converter tests;
@@ -241,6 +276,22 @@ if(IKB_BUILD_TESTS)
     endif()
     target_compile_options(test_reader PRIVATE ${IKB_STRICT_WARN_FLAGS})
     add_test(NAME test_reader COMMAND test_reader)
+
+    add_executable(test_sdl_reader
+        apps/reader/main_sdl.c
+        tests/test_sdl_reader.c
+    )
+    target_include_directories(test_sdl_reader PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/sdl_stub"
+    )
+    target_link_libraries(test_sdl_reader PRIVATE reader_app_adapters)
+    target_compile_definitions(test_sdl_reader PRIVATE
+        _POSIX_C_SOURCE=200809L
+        IKB_SDL_TEST_ENTRY=1
+        IKB_TESTDATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/testdata"
+    )
+    target_compile_options(test_sdl_reader PRIVATE ${IKB_STRICT_WARN_FLAGS})
+    add_test(NAME test_sdl_reader COMMAND test_sdl_reader)
 
     if(IKB_BUILD_TOOLS)
         set(IKB_STB_WRITE_IMPL_C "${CMAKE_CURRENT_BINARY_DIR}/ikb_stb_image_write_impl.c")
