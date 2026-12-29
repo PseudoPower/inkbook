@@ -37,6 +37,7 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
 option(IKB_BUILD_TOOLS "Build InkBook CLI tools" ON)
+option(IKB_BUILD_APPS  "Build InkBook reference reader apps" ON)
 option(IKB_BUILD_TESTS "Build InkBook unit and mutation tests" ON)
 option(IKB_SANITIZE    "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(IKB_FUZZ        "Build native libFuzzer targets (-fsanitize=fuzzer,address,undefined)" OFF)
@@ -72,6 +73,26 @@ if(NOT IKB_SANITIZE AND NOT IKB_FUZZ)
     target_compile_options(ikb PRIVATE -Wframe-larger-than=512)
 endif()
 
+# Layer 2 core: pure C11, ZERO external or OS dependencies (depends ONLY on ikb)
+add_library(reader STATIC
+    libs/reader/src/rd_utf8.c
+    libs/reader/src/rd_linebreak.c
+    libs/reader/src/rd_shape.c
+    libs/reader/src/rd_layout.c
+    libs/reader/src/rd_raster.c
+    libs/reader/src/rd_source_ikb.c
+    libs/reader/src/rd_session.c
+)
+target_include_directories(reader
+    PUBLIC  "${CMAKE_CURRENT_SOURCE_DIR}/libs/reader/include"
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/libs/reader/src"
+)
+target_link_libraries(reader PUBLIC ikb)
+target_compile_options(reader PRIVATE ${IKB_STRICT_WARN_FLAGS} -Wconversion)
+if(NOT IKB_SANITIZE AND NOT IKB_FUZZ)
+    target_compile_options(reader PRIVATE -Wframe-larger-than=512)
+endif()
+
 # Optional POSIX / stdio platform adapter (not part of ESP-IDF build)
 add_library(ikb_port STATIC
     libs/ikb/port/ikb_stdio.c
@@ -82,6 +103,35 @@ target_include_directories(ikb_port
 target_link_libraries(ikb_port PUBLIC ikb)
 target_compile_definitions(ikb_port PRIVATE _POSIX_C_SOURCE=200809L)
 target_compile_options(ikb_port PRIVATE ${IKB_STRICT_WARN_FLAGS})
+
+# Layer 3a reference font & image adapters (apps/reader)
+find_library(IKB_MATH_LIB m)
+add_library(reader_app_adapters STATIC
+    apps/reader/font_builtin.c
+    apps/reader/font_ttf.c
+    apps/reader/image_stb.c
+)
+target_include_directories(reader_app_adapters
+    PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/apps/reader"
+)
+target_include_directories(reader_app_adapters SYSTEM
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party"
+)
+target_link_libraries(reader_app_adapters PUBLIC reader ikb_port)
+if(IKB_MATH_LIB)
+    target_link_libraries(reader_app_adapters PUBLIC "${IKB_MATH_LIB}")
+endif()
+target_compile_options(reader_app_adapters PRIVATE ${IKB_STRICT_WARN_FLAGS})
+
+if(IKB_BUILD_APPS)
+    add_executable(ikb-render apps/reader/main_render.c)
+    target_include_directories(ikb-render SYSTEM
+        PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party"
+    )
+    target_link_libraries(ikb-render PRIVATE reader_app_adapters)
+    target_compile_definitions(ikb-render PRIVATE _POSIX_C_SOURCE=200809L)
+    target_compile_options(ikb-render PRIVATE ${IKB_STRICT_WARN_FLAGS})
+endif()
 
 # Layer 3b CLI tools
 if(IKB_BUILD_TOOLS)
@@ -137,6 +187,23 @@ if(IKB_BUILD_TESTS)
     endif()
     target_compile_options(test_format PRIVATE ${IKB_STRICT_WARN_FLAGS})
     add_test(NAME test_format COMMAND test_format)
+
+    add_executable(test_reader tests/test_reader.c)
+    target_include_directories(test_reader SYSTEM
+        PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party"
+    )
+    target_link_libraries(test_reader PRIVATE reader_app_adapters)
+    target_compile_definitions(test_reader PRIVATE
+        _POSIX_C_SOURCE=200809L
+        IKB_TESTDATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/testdata"
+    )
+    if(IKB_BUILD_APPS)
+        target_compile_definitions(test_reader PRIVATE
+            IKB_RENDER_BIN="$<TARGET_FILE:ikb-render>"
+        )
+    endif()
+    target_compile_options(test_reader PRIVATE ${IKB_STRICT_WARN_FLAGS})
+    add_test(NAME test_reader COMMAND test_reader)
 
     # Standalone deterministic mutation fuzz runners (always runnable under ctest & ASan/UBSan)
     foreach(FUZZ_NAME IN ITEMS fuzz_codec fuzz_ikc fuzz_ikb)
