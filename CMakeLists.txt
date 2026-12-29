@@ -133,6 +133,32 @@ if(IKB_BUILD_APPS)
     target_compile_options(ikb-render PRIVATE ${IKB_STRICT_WARN_FLAGS})
 endif()
 
+# Third-party ZIP + image decoder translation unit (used ONLY by epub2ikb & converter tests;
+# warnings suppressed ONLY on third_party code while tools/ & tests/ keep strict -Werror)
+if(IKB_BUILD_TOOLS OR IKB_BUILD_TESTS)
+    set(IKB_STB_IMAGE_IMPL_C "${CMAKE_CURRENT_BINARY_DIR}/ikb_stb_image_impl.c")
+    if(NOT EXISTS "${IKB_STB_IMAGE_IMPL_C}")
+        file(WRITE "${IKB_STB_IMAGE_IMPL_C}"
+            "#define STB_IMAGE_IMPLEMENTATION\n"
+            "#define STBI_NO_LINEAR\n"
+            "#define STBI_NO_HDR\n"
+            "#define STBI_MAX_DIMENSIONS 16384\n"
+            "#include \"stb_image.h\"\n"
+        )
+    endif()
+    add_library(ikb_epub_third_party STATIC
+        third_party/miniz.c
+        "${IKB_STB_IMAGE_IMPL_C}"
+    )
+    target_include_directories(ikb_epub_third_party SYSTEM
+        PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party"
+    )
+    target_compile_definitions(ikb_epub_third_party
+        PUBLIC MINIZ_NO_ZLIB_COMPATIBLE_NAMES
+    )
+    target_compile_options(ikb_epub_third_party PRIVATE -w)
+endif()
+
 # Layer 3b CLI tools
 if(IKB_BUILD_TOOLS)
     add_executable(ikb-inspect tools/ikb_inspect.c)
@@ -144,6 +170,17 @@ if(IKB_BUILD_TOOLS)
     target_link_libraries(ikb-merge PRIVATE ikb_port)
     target_compile_definitions(ikb-merge PRIVATE _POSIX_C_SOURCE=200809L)
     target_compile_options(ikb-merge PRIVATE ${IKB_STRICT_WARN_FLAGS})
+
+    # Zero third_party dependency: links ONLY ikb_port
+    add_executable(txt2ikb tools/txt2ikb.c)
+    target_link_libraries(txt2ikb PRIVATE ikb_port)
+    target_compile_definitions(txt2ikb PRIVATE _POSIX_C_SOURCE=200809L)
+    target_compile_options(txt2ikb PRIVATE ${IKB_STRICT_WARN_FLAGS})
+
+    add_executable(epub2ikb tools/epub2ikb.c)
+    target_link_libraries(epub2ikb PRIVATE ikb_port ikb_epub_third_party)
+    target_compile_definitions(epub2ikb PRIVATE _POSIX_C_SOURCE=200809L)
+    target_compile_options(epub2ikb PRIVATE ${IKB_STRICT_WARN_FLAGS})
 endif()
 
 # Unit tests & deterministic fuzz mutation corpus runners
@@ -204,6 +241,32 @@ if(IKB_BUILD_TESTS)
     endif()
     target_compile_options(test_reader PRIVATE ${IKB_STRICT_WARN_FLAGS})
     add_test(NAME test_reader COMMAND test_reader)
+
+    if(IKB_BUILD_TOOLS)
+        set(IKB_STB_WRITE_IMPL_C "${CMAKE_CURRENT_BINARY_DIR}/ikb_stb_image_write_impl.c")
+        if(NOT EXISTS "${IKB_STB_WRITE_IMPL_C}")
+            file(WRITE "${IKB_STB_WRITE_IMPL_C}"
+                "#define STB_IMAGE_WRITE_IMPLEMENTATION\n"
+                "#include \"stb_image_write.h\"\n"
+            )
+        endif()
+        add_library(ikb_test_stb_write STATIC "${IKB_STB_WRITE_IMPL_C}")
+        target_include_directories(ikb_test_stb_write SYSTEM
+            PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party"
+        )
+        target_compile_options(ikb_test_stb_write PRIVATE -w)
+
+        add_executable(test_converters tests/test_converters.c)
+        target_link_libraries(test_converters PRIVATE ikb_port ikb_epub_third_party ikb_test_stb_write)
+        target_compile_definitions(test_converters PRIVATE
+            _POSIX_C_SOURCE=200809L
+            IKB_TXT2IKB_BIN="$<TARGET_FILE:txt2ikb>"
+            IKB_EPUB2IKB_BIN="$<TARGET_FILE:epub2ikb>"
+            IKB_INSPECT_BIN="$<TARGET_FILE:ikb-inspect>"
+        )
+        target_compile_options(test_converters PRIVATE ${IKB_STRICT_WARN_FLAGS})
+        add_test(NAME test_converters COMMAND test_converters)
+    endif()
 
     # Standalone deterministic mutation fuzz runners (always runnable under ctest & ASan/UBSan)
     foreach(FUZZ_NAME IN ITEMS fuzz_codec fuzz_ikc fuzz_ikb)
