@@ -224,6 +224,29 @@ WeRead 服务端通过 `POST /book/read` 同步章内阅读位置，`chapter_off
 - **字体**：把固件现有的内置点阵字库、SD 卡字库与 TTF 封装为 `rd_font_t` / `rd_face_t`，用 `rd_face_t::prewarm` 对接现有的 TTF 预热逻辑。
 - **帧缓冲**：`rd_raster_page()` 直接输出 `I4`（`684×1216` 约 406 KiB）或 `I1`（约 102 KiB）帧缓冲给 EPD 驱动，并按 `rd_page_info_t.refresh_hint`（`RD_REFRESH_FAST` / `RD_REFRESH_GC16`）选择波形。
 
+### 6.4 方案 B 复审与跨仓验收
+
+本轮复审确认 `libweread` 与 `ibreader` 互不依赖，`rd_source_weread` 位于 `weread-app`。主要偏差是固件仍独立编排在线业务。以下为待验收项，涉及多个仓库的场景应使用相互兼容的提交和子模块版本复测。
+
+| 优先级 | 问题 | 主责与配合 | 跨仓通过条件 |
+|---|---|---|---|
+| P0 | 登录与在线书架仅在固件走完整流程 | `weread-app` 主责，`eink-firmware` 接入 | 独立应用、动态插件和固件共用登录与书架流程。取消后无旧回调生效，在线刷新后断网仍可重开书架 |
+| P1 | 网络请求持锁阻塞翻页 | `weread-app` 主责，`ibreader` 验证宿主 | 模拟请求保持未完成时，已缓存页能翻页、呈现并更新本地位置 |
+| P1 | 首次云端续读后同步被阻塞 | `weread-app` 与 `libweread` | 从云端 UTF-16 偏移 600 翻到 610，远端未变可提交并确认。远端已变时不自动覆盖，用户可解决冲突 |
+| P1 | 同书内迟到的补章结果抢回阅读位置 | `weread-app` 主责，`ibreader` 验证宿主 | 102 就绪前已翻到 103，则留在 103。仍等在 102 时恢复非零锚点 |
+| P2 | 补章已落盘，休眠时通知丢失 | `weread-app` 主责，宿主与固件配合 | 重挂载成功后重新检查当前占位章，无需再次下载。旧通知不能改写新会话 |
+| P2 | 整书目录重复扫描索引 | `libweread` 提供批量查询，`weread-app` 使用 | 仅有合并文件的千章样本一次目录刷新只扫描一遍整书索引，状态与单章查询一致 |
+| P2 | SDK 默认构建依赖兄弟仓库 | `libweread` 主责，应用及固件显式启用 | SDK 默认在没有 `inkbook` 和 `ibreader` 时独立构建。启用格式支持只增加对 `libikb` 的依赖 |
+
+各仓的复现步骤和验收清单见 [weread-app](https://github.com/PseudoPower/weread-app/blob/main/docs/reader-integration.md)、[libweread](https://github.com/PseudoPower/libweread/blob/main/docs/plan-b-acceptance.md)、[ibreader](https://github.com/PseudoPower/ibreader/blob/main/docs/architecture.md) 和 [eink-firmware](https://github.com/PseudoPower/eink-firmware/blob/main/docs/weread-provider.md)。
+
+### 6.5 格式库的索引验收口径
+
+本仓沿用 [`ikb_scan_index`](../libs/ikb/include/ikb/ikb_book.h) 和现有文件格式。账号隔离、缓存优先级与徽标计算分别由 SDK 和应用负责。测试只统计本次扫描落在索引区的 `read_at` 调用，区分文件头、章节元数据和实际开章所需的额外读取。
+
+- [ ] 用 1,000 条索引记录验证顺序扫描。每条 32 B，按当前 256 B 分批实现，共 125 次索引读取。回调顺序与文件顺序一致，包含缺章占位。若改动分块大小，按相同口径重算读取上限。
+- [ ] 分别注入索引 CRC 错误、CRC 正确但条目非法、读取中断，验证返回 `IKB_ERR_CRC`、`IKB_ERR_FORMAT` 和底层 I/O 错误。回调可能早于 CRC 校验结束，调用方只在整次扫描成功后发布结果。单条 UID 查询仍可独立使用。
+
 ---
 
 ## 7. M4 实机验收与压测清单（Metalio 470 / ESP32-S31）
