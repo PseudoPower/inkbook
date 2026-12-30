@@ -2015,6 +2015,371 @@ static void test_ikb_scan_index_fault_injection(void) {
     free(expected);
 }
 
+/* -------------------------------------------------------------------------
+ * Test 9: P2-1 standalone .ikc isolation against corrupt book.ikb
+ *   (integration-weread §6.5 & §6.6 "本仓对 P2-1 的验证")
+ *   - Valid standalone 101.ikc (normal chapter with UTF-16 count) and
+ *     103.ikc (with IKC_FLAG_HAS_MISSING_IMAGES) alongside a multi-chapter
+ *     book.ikb (10 chapters = 2 index batches of 8 + 2 entries).
+ *   - Fault (a): Corrupt book.ikb header (bad magic -> IKB_ERR_FORMAT,
+ *     bad header CRC -> IKB_ERR_CRC).
+ *   - Fault (b): Corrupt book.ikb index CRC -> ikb_scan_index returns
+ *     IKB_ERR_CRC and pre-CRC staged callbacks are NOT published.
+ *   - Fault (c): Underlying read_at I/O error partway through ikb_scan_index
+ *     (batch 2 after 8 batch-1 callbacks) -> returns IKB_ERR_IO and staged
+ *     callbacks are NOT published.
+ *   - Under all three faults, opening and loading standalone 101.ikc and
+ *     103.ikc via ikc_open + ikc_load_meta_and_text still succeed identically.
+ * ------------------------------------------------------------------------- */
+typedef struct {
+    const uint8_t *ikc_bytes;
+    size_t         ikc_size;
+    const char    *expected_text;
+    uint32_t       expected_text_size;
+    uint32_t       expected_uid;
+    uint32_t       expected_utf16;
+    uint16_t       expected_flags;
+    uint16_t       expected_image_count;
+    bool           expect_missing_img;
+    const char    *expected_alt;
+} standalone_ikc_expect_t;
+
+static bool verify_standalone_ikc(const standalone_ikc_expect_t *exp) {
+    const ikb_alloc_t *alloc = ikb_stdio_alloc_ptr();
+    ikb_mem_io_t mio;
+    ikb_io_t io;
+    ikb_mem_io_init_ro(&mio, exp->ikc_bytes, exp->ikc_size, &io);
+
+    ikc_reader_t cr;
+    if (ikc_open(&cr, &io, NULL) != IKB_OK) {
+        return false;
+    }
+    if (cr.hdr.chapter_uid != exp->expected_uid
+        || cr.hdr.char_count_utf16 != exp->expected_utf16
+        || cr.hdr.flags != exp->expected_flags
+        || cr.hdr.text_raw_size != exp->expected_text_size
+        || cr.hdr.image_count != exp->expected_image_count) {
+        return false;
+    }
+
+    void *owner = NULL;
+    ikc_chapter_view_t view;
+    if (ikc_load_meta_and_text(&cr, alloc, alloc, &owner, &view) != IKB_OK) {
+        return false;
+    }
+
+    bool ok = (owner != NULL)
+        && (view.chapter_uid == exp->expected_uid)
+        && (view.char_count_utf16 == exp->expected_utf16)
+        && (view.flags == exp->expected_flags)
+        && (view.text_size == exp->expected_text_size)
+        && (view.text != NULL)
+        && (memcmp(view.text, exp->expected_text, (size_t)exp->expected_text_size) == 0)
+        && (view.image_count == exp->expected_image_count);
+
+    if (ok && exp->expect_missing_img) {
+        ikb_image_info_t img;
+        const char *alt = NULL;
+        uint8_t dummy_pix[16];
+        ok = ((view.flags & IKC_FLAG_HAS_MISSING_IMAGES) != 0u)
+            && (ikc_view_image(&view, 0u, &img, &alt) == IKB_OK)
+            && (img.pixel_fmt == (uint8_t)IKB_PIX_NONE)
+            && ((img.flags & IKB_IMG_FLAG_SOURCE_MISSING) != 0u)
+            && (exp->expected_alt != NULL)
+            && (img.alt_len == strlen(exp->expected_alt))
+            && (alt != NULL)
+            && (memcmp(alt, exp->expected_alt, (size_t)img.alt_len) == 0)
+            && (ikc_decode_image(&cr, &img, alloc, IKB_PIX_L8, IKB_DITHER_NONE,
+                                 dummy_pix, sizeof(dummy_pix)) == IKB_ERR_NOT_FOUND);
+    }
+
+    alloc->free(alloc->ctx, owner);
+    return ok;
+}
+
+static void test_standalone_ikc_unaffected_by_corrupt_ikb(void) {
+    enum { k_book_chapters = 10u };
+    const ikb_alloc_t *alloc = ikb_stdio_alloc_ptr();
+
+    /* 1. Build valid standalone 101.ikc (normal chapter with UTF-16 count incl. surrogate pair) */
+    const char *text101 = "第一百零一章 独立章节\n即使整书损坏，独立缓存仍应完整可读。\xF0\x9F\x93\x96";
+    const uint32_t text101_len = (uint32_t)strlen(text101);
+    ikb_grow_io_t g_101;
+    ikc_header_t hdr101;
+    {
+        ikc_build_meta_t m101;
+        memset(&m101, 0, sizeof(m101));
+        m101.chapter_uid   = 101u;
+        m101.flags         = 0u;
+        m101.text_codec    = IKB_CODEC_RAW;
+        m101.compute_utf16 = true;
+        m101.text          = text101;
+        m101.text_size     = text101_len;
+
+        ikb_io_t dst101;
+        ikb_grow_io_init(&g_101, true /* write-only */, &dst101);
+        CHECK(ikc_write(&dst101, &m101, NULL, NULL, alloc, &hdr101) == IKB_OK);
+        CHECK(hdr101.chapter_uid == 101u);
+        CHECK(hdr101.char_count_utf16 == 32u);
+        CHECK(hdr101.flags == 0u);
+    }
+
+    /* 2. Build valid standalone 103.ikc (with IKC_FLAG_HAS_MISSING_IMAGES) */
+    const char *text103 = "第一百零三章 缺图独立章节\n\xEF\xBF\xBC\n正文在缺图占位之后继续。";
+    const uint32_t text103_len = (uint32_t)strlen(text103);
+    const char *alt103 = "离线缺图占位";
+    ikb_grow_io_t g_103;
+    ikc_header_t hdr103;
+    {
+        const char *ph = strstr(text103, "\xEF\xBF\xBC");
+        CHECK(ph != NULL);
+        ikc_image_input_t img103;
+        memset(&img103, 0, sizeof(img103));
+        img103.text_offset = (uint32_t)(ph - text103);
+        img103.orig_w      = 480u;
+        img103.orig_h      = 320u;
+        img103.pixel_fmt   = IKB_PIX_NONE;
+        img103.codec       = IKB_CODEC_RAW;
+        img103.flags       = IKB_IMG_FLAG_SOURCE_MISSING;
+        img103.alt         = alt103;
+        img103.alt_len     = (uint16_t)strlen(alt103);
+
+        ikc_build_meta_t m103;
+        memset(&m103, 0, sizeof(m103));
+        m103.chapter_uid   = 103u;
+        m103.flags         = IKC_FLAG_TEXT_VERBATIM;
+        m103.text_codec    = IKB_CODEC_RAW;
+        m103.compute_utf16 = true;
+        m103.text          = text103;
+        m103.text_size     = text103_len;
+        m103.images        = &img103;
+        m103.image_count   = 1u;
+
+        ikb_io_t dst103;
+        ikb_grow_io_init(&g_103, true /* write-only */, &dst103);
+        CHECK(ikc_write(&dst103, &m103, NULL, NULL, alloc, &hdr103) == IKB_OK);
+        CHECK(hdr103.chapter_uid == 103u);
+        CHECK(hdr103.char_count_utf16 == 28u);
+        CHECK(hdr103.flags == (IKC_FLAG_TEXT_VERBATIM | IKC_FLAG_HAS_IMAGES | IKC_FLAG_HAS_MISSING_IMAGES));
+    }
+
+    const standalone_ikc_expect_t exp101 = {
+        g_101.data, g_101.size, text101, text101_len,
+        101u, hdr101.char_count_utf16, hdr101.flags, 0u, false, NULL
+    };
+    const standalone_ikc_expect_t exp103 = {
+        g_103.data, g_103.size, text103, text103_len,
+        103u, hdr103.char_count_utf16, hdr103.flags, 1u, true, alt103
+    };
+
+    /* 3. Build valid book.ikb with 10 chapters (UIDs 101..110; 102 & 103 missing in book.ikb;
+     *    101, 104, 105..110 embedded) so ikb_scan_index reads 2 batches (8 + 2 entries). */
+    ikb_grow_io_t g_book;
+    {
+        uint8_t meta_tlv[256];
+        size_t meta_len = 0u;
+        const char *title = "独立章节隔离验收整书";
+        const char *bid   = "p2-1-standalone-isolation-book";
+        CHECK(ikb_meta_append_str(meta_tlv, sizeof(meta_tlv), &meta_len,
+                                  IKB_META_TITLE, title, strlen(title)) == IKB_OK);
+        CHECK(ikb_meta_append_str(meta_tlv, sizeof(meta_tlv), &meta_len,
+                                  IKB_META_BOOK_ID, bid, strlen(bid)) == IKB_OK);
+
+        ikb_book_meta_buf_t mbuf = { meta_tlv, (uint32_t)meta_len, 0u };
+        ikb_io_t book_dst;
+        ikb_grow_io_init(&g_book, true /* write-only */, &book_dst);
+
+        ikb_merger_t merger;
+        CHECK(ikb_merge_begin(&merger, &book_dst, &mbuf, NULL, NULL, 0u, k_book_chapters, alloc) == IKB_OK);
+
+        /* Index 0: embedded 101.ikc */
+        ikb_mem_io_t m101_ro;
+        ikb_io_t io101_ro;
+        ikb_mem_io_init_ro(&m101_ro, g_101.data, g_101.size, &io101_ro);
+        CHECK(ikb_merge_add_ikc(&merger, &io101_ro, true) == IKB_OK);
+
+        /* Index 1 & 2: missing placeholders for UIDs 102 & 103 */
+        CHECK(ikb_merge_add_missing(&merger, 102u, 1024u) == IKB_OK);
+        CHECK(ikb_merge_add_missing(&merger, 103u, 2048u) == IKB_OK);
+
+        /* Index 3..9: embedded chapters 104..110 */
+        uint8_t ch_buf[512];
+        for (uint32_t uid = 104u; uid <= 110u; uid++) {
+            char ch_txt[96];
+            int n = snprintf(ch_txt, sizeof(ch_txt), "第%u章 整书内嵌正文\n用于 P2-1 隔离测试。", uid);
+            CHECK(n > 0 && (size_t)n < sizeof(ch_txt));
+
+            ikc_build_meta_t cmeta;
+            memset(&cmeta, 0, sizeof(cmeta));
+            cmeta.chapter_uid   = uid;
+            cmeta.text_codec    = IKB_CODEC_RAW;
+            cmeta.compute_utf16 = true;
+            cmeta.text          = ch_txt;
+            cmeta.text_size     = (uint32_t)n;
+
+            ikb_mem_io_t ch_mem;
+            ikb_io_t ch_io;
+            ikb_mem_io_init_rw(&ch_mem, ch_buf, 0u, sizeof(ch_buf), &ch_io);
+            CHECK(ikc_write(&ch_io, &cmeta, NULL, NULL, NULL, NULL) == IKB_OK);
+            CHECK(ikb_merge_add_ikc(&merger, &ch_io, true) == IKB_OK);
+        }
+
+        CHECK(ikb_merge_finish(&merger) == IKB_OK);
+    }
+
+    ikb_chapter_entry_t staged[k_book_chapters];
+    ikb_chapter_entry_t published[k_book_chapters];
+    scan_collector_t col;
+    memset(&col, 0, sizeof(col));
+    col.staged    = staged;
+    col.published = published;
+    col.capacity  = k_book_chapters;
+
+    /* 4. Baseline: standalone 101.ikc / 103.ikc AND valid book.ikb all succeed */
+    CHECK(verify_standalone_ikc(&exp101));
+    CHECK(verify_standalone_ikc(&exp103));
+    {
+        ikb_mem_io_t base_mem;
+        ikb_io_t base_io, wrapped_io;
+        counted_io_t cio;
+        ikb_mem_io_init_ro(&base_mem, g_book.data, g_book.size, &base_io);
+        counted_io_init(&cio, &base_io, &wrapped_io);
+
+        ikb_reader_t br;
+        CHECK(ikb_open(&br, &wrapped_io, NULL) == IKB_OK);
+        CHECK(br.hdr.chapter_count == k_book_chapters);
+        counted_io_set_sections(&cio, &br.hdr);
+        counted_io_reset_index_seq(&cio, br.hdr.index_offset, true);
+
+        CHECK(scan_and_publish(&br, &col) == IKB_OK);
+        CHECK(cio.index_reads == 2u && cio.index_seq_ok);
+        CHECK(col.order_ok && col.callbacks_seen == k_book_chapters);
+        CHECK(col.published_valid && col.published_count == k_book_chapters);
+        CHECK(col.published[0].chapter_uid == 101u && !ikb_chapter_entry_is_missing(&col.published[0]));
+        CHECK(col.published[1].chapter_uid == 102u && ikb_chapter_entry_is_missing(&col.published[1]));
+        CHECK(col.published[2].chapter_uid == 103u && ikb_chapter_entry_is_missing(&col.published[2]));
+        CHECK(col.published[3].chapter_uid == 104u && !ikb_chapter_entry_is_missing(&col.published[3]));
+        CHECK(col.published[4].chapter_uid == 105u && !ikb_chapter_entry_is_missing(&col.published[4]));
+
+        ikc_reader_t emb_ch;
+        CHECK(ikb_open_chapter(&br, 0u, &emb_ch) == IKB_OK && emb_ch.hdr.chapter_uid == 101u);
+        void *emb_owner = NULL;
+        ikc_chapter_view_t emb_view;
+        CHECK(ikc_load_meta_and_text(&emb_ch, alloc, alloc, &emb_owner, &emb_view) == IKB_OK);
+        CHECK(emb_view.text_size == text101_len && memcmp(emb_view.text, text101, text101_len) == 0);
+        alloc->free(alloc->ctx, emb_owner);
+
+        CHECK(ikb_open_chapter(&br, 2u, &emb_ch) == IKB_ERR_NOT_FOUND);
+        CHECK(ikb_open_chapter(&br, 3u, &emb_ch) == IKB_OK && emb_ch.hdr.chapter_uid == 104u);
+        CHECK(ikb_open_chapter(&br, 4u, &emb_ch) == IKB_OK && emb_ch.hdr.chapter_uid == 105u);
+    }
+
+    uint8_t *mut = (uint8_t *)malloc(g_book.size);
+    CHECK(mut != NULL);
+    const uint64_t idx_off = get_u64_le(g_book.data + 0x48u);
+
+    /* 5. Fault (a): Corrupt book.ikb file header (bad magic & bad header CRC) */
+    {
+        ikb_mem_io_t mut_mem;
+        ikb_io_t mut_io;
+        ikb_reader_t br;
+
+        /* (a1) Bad magic -> IKB_ERR_FORMAT */
+        memcpy(mut, g_book.data, g_book.size);
+        mut[0] ^= 0xFFu;
+        ikb_mem_io_init_ro(&mut_mem, mut, g_book.size, &mut_io);
+        CHECK(ikb_open(&br, &mut_io, NULL) == IKB_ERR_FORMAT);
+        CHECK(verify_standalone_ikc(&exp101));
+        CHECK(verify_standalone_ikc(&exp103));
+
+        /* (a2) Valid magic, corrupted header CRC -> IKB_ERR_CRC */
+        memcpy(mut, g_book.data, g_book.size);
+        mut[0x08u] ^= 0x01u;
+        ikb_mem_io_init_ro(&mut_mem, mut, g_book.size, &mut_io);
+        CHECK(ikb_open(&br, &mut_io, NULL) == IKB_ERR_CRC);
+        CHECK(verify_standalone_ikc(&exp101));
+        CHECK(verify_standalone_ikc(&exp103));
+    }
+
+    /* 6. Fault (b): Corrupt book.ikb index CRC -> ikb_scan_index returns IKB_ERR_CRC,
+     *    pre-CRC callbacks are NOT published as verified slices. */
+    {
+        ikb_mem_io_t mut_mem;
+        ikb_io_t base_io, wrapped_io;
+        counted_io_t cio;
+        ikb_reader_t br;
+
+        /* (b1) Flip byte in last index entry without updating index_crc32 */
+        memcpy(mut, g_book.data, g_book.size);
+        mut[idx_off + (k_book_chapters - 1u) * IKB_INDEX_ENTRY_SIZE + 0x0Cu] ^= 0x01u;
+        ikb_mem_io_init_ro(&mut_mem, mut, g_book.size, &base_io);
+        counted_io_init(&cio, &base_io, &wrapped_io);
+        CHECK(ikb_open(&br, &wrapped_io, NULL) == IKB_OK);
+        counted_io_set_sections(&cio, &br.hdr);
+
+        memset(published, 0, sizeof(published));
+        col.published_valid = false;
+        col.published_count = 0u;
+        CHECK(scan_and_publish(&br, &col) == IKB_ERR_CRC);
+        CHECK(cio.index_reads == 2u);
+        CHECK(col.callbacks_seen == k_book_chapters);
+        CHECK(col.staged_count == 0u && !col.published_valid && col.published_count == 0u);
+        CHECK(verify_standalone_ikc(&exp101));
+        CHECK(verify_standalone_ikc(&exp103));
+
+        /* (b2) Corrupt hdr.index_crc32 directly (with resealed header CRC) */
+        memcpy(mut, g_book.data, g_book.size);
+        mut[0x54u] ^= 0x5Au;
+        reseal_ikb_hdr_crc(mut);
+        ikb_mem_io_init_ro(&mut_mem, mut, g_book.size, &base_io);
+        counted_io_init(&cio, &base_io, &wrapped_io);
+        CHECK(ikb_open(&br, &wrapped_io, NULL) == IKB_OK);
+        counted_io_set_sections(&cio, &br.hdr);
+
+        memset(published, 0, sizeof(published));
+        col.published_valid = false;
+        col.published_count = 0u;
+        CHECK(scan_and_publish(&br, &col) == IKB_ERR_CRC);
+        CHECK(cio.index_reads == 2u);
+        CHECK(col.callbacks_seen == k_book_chapters);
+        CHECK(col.staged_count == 0u && !col.published_valid && col.published_count == 0u);
+        CHECK(verify_standalone_ikc(&exp101));
+        CHECK(verify_standalone_ikc(&exp103));
+    }
+
+    /* 7. Fault (c): Underlying read_at I/O error partway through ikb_scan_index
+     *    (batch 1 visits 8 entries, batch 2 fails with IKB_ERR_IO) -> staged callbacks
+     *    are NOT published, standalone 101.ikc / 103.ikc remain unaffected. */
+    {
+        ikb_mem_io_t base_mem;
+        ikb_io_t base_io, wrapped_io;
+        counted_io_t cio;
+        ikb_mem_io_init_ro(&base_mem, g_book.data, g_book.size, &base_io);
+        counted_io_init(&cio, &base_io, &wrapped_io);
+
+        ikb_reader_t br;
+        CHECK(ikb_open(&br, &wrapped_io, NULL) == IKB_OK);
+        counted_io_set_sections(&cio, &br.hdr);
+        cio.fail_on_index_read = 2u;
+        cio.fail_err           = IKB_ERR_IO;
+
+        memset(published, 0, sizeof(published));
+        col.published_valid = false;
+        col.published_count = 0u;
+        CHECK(scan_and_publish(&br, &col) == IKB_ERR_IO);
+        CHECK(cio.index_reads == 2u);
+        CHECK(col.callbacks_seen == 8u);
+        CHECK(col.staged_count == 0u && !col.published_valid && col.published_count == 0u);
+        CHECK(verify_standalone_ikc(&exp101));
+        CHECK(verify_standalone_ikc(&exp103));
+    }
+
+    free(mut);
+    ikb_grow_io_free(&g_book);
+    ikb_grow_io_free(&g_103);
+    ikb_grow_io_free(&g_101);
+}
+
 int main(void) {
     printf("Running test_format\n");
 
@@ -2026,6 +2391,7 @@ int main(void) {
     RUN_TEST(test_negative_and_tamper_cases);
     RUN_TEST(test_ikb_scan_index_1000_entries_and_uid_lookup);
     RUN_TEST(test_ikb_scan_index_fault_injection);
+    RUN_TEST(test_standalone_ikc_unaffected_by_corrupt_ikb);
 
     printf("test_format summary: %d/%d passed\n", g_tests_run - g_tests_failed, g_tests_run);
     return (g_tests_failed == 0) ? 0 : 1;
