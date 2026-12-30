@@ -10,23 +10,30 @@
 |---|---|---|
 | **`PseudoPower/inkbook`** | `.ikb` / `.ikc` 二进制容器标准、`libikb` 编解码与零转码合并器、`epub2ikb` / `txt2ikb` 工具链 | 零外部依赖 |
 | **`PseudoPower/ibreader`** | 零浮点中日英混排与 `L8/I4/I1` 软光栅引擎、跨平台 `PAL (infra)`、声明式墨水屏五视图 UI、开箱即用本地阅读器 | `inkbook` |
-| **`PseudoPower/libweread`** | 微信读书协议、登录续期、v2 缓存、`.wrz/.wrc → .ikc` 展开、`book.ikb` 合并、`WRP/WRQ` 进度同步状态机与 `rd_source_weread` | `inkbook`（可选 `WR_WITH_IKB`，**不依赖 `ibreader`**） |
-| **`PseudoPower/weread-app`** | 单一 `weread_provider` 纯 C11 核心同时产出：① 树莓派/桌面开箱即用独立 `weread-app`；② `ibreader` 动态插件 `libibr_weread.so`；③ ESP-IDF 静态应用组件 | `libweread` + `ibreader` |
+| **`PseudoPower/libweread`** | 微信读书协议、登录续期、v2 缓存、`.wrz/.wrc → .ikc` 展开、`book.ikb` 合并、`WRP/WRQ` 进度同步状态机 | `inkbook`（可选 `WR_WITH_IKB`，**不依赖 `ibreader`**） |
+| **`PseudoPower/weread-app`** | 维护 `weread_provider` 和 `rd_source_weread`，协调缺章下载、刷新与进度事件。独立客户端、动态插件和 ESP-IDF 静态组件共用这套适配 | `libweread` + `ibreader` |
 | **`PseudoPower/eink-firmware`** | 纯硬件 BSP（S31 `EPDiy` 4bpp / S3 `SSD1677` 1bpp）、电源休眠卸卡、`ibreader PAL` 板级端口与极简系统 UI | `inkbook` + `ibreader` + `libweread` + `weread-app` |
 
-> **修订说明**：本版依据 [design-r3-review.md](design-r3-review.md) 修订。文中涉及 libweread 的行为已对照 `libweread` 源码（`caa2658`）核对；涉及 `weread-firmware` 的说法尚未核对，统一列在 §8。
+> **适用范围**　本文记录目标架构和验收条件。§8 记录迁移前的固件行为。D1–D3 的评审背景见 [r3 评审](design-r3-review.md)，D4 明确拆仓后的适配器归属。
 
 ---
 
 ## 0. 已拍板的关键决策
 
-以下三项已于 2026-12-29 拍板确认采用默认方案：
-
 | ID | 决策 | 已确认方案 | 备选（未采用） |
 |---|---|---|---|
 | D1 | `.wrz` 与 `cache/img/` 在展开为 `.ikc` 后是否保留 | **保留 `.wrz`**，作为重新展开的唯一数据源（格式升级、补图、转换器修复时使用）；`cache/img/` 不主动删除，交给账号图片缓存的 LRU 淘汰 | 展开成功后删除 `.wrz`，省空间，但缺图无法修复、格式升级只能重新联网下载 |
-| D2 | `.wrz → .ikc` 展开代码放在哪里 | **libweread 内的可选模块**：`src/ikc/wr_ikc.c`，由编译开关 `WR_WITH_IKB` 控制（CMake option + Kconfig），开启时依赖 inkbook `libs/ikb`；关闭时 libweread 行为不变 | 放在 `weread-firmware` 侧做适配层，libweread 完全不感知 inkbook |
+| D2 | `.wrz → .ikc` 展开代码放在哪里 | `libweread` 内的可选模块 `src/ikc/wr_ikc.c` 由 `WR_WITH_IKB` 控制（CMake 和 Kconfig）。开启后依赖 `libikb`，关闭时保留原有行为 | 放在 `eink-firmware` 侧做适配层，libweread 完全不感知 inkbook |
 | D3 | 合并出的 `book.ikb` 可以导出到哪里 | **加密书只留在账号缓存目录**（`books/<book_dir>/v<version>/book.ikb`）；只有未加密章节（`.wrz` 无 `encryptKey`）组成的书和用户自传书（`CB_*`）允许导出到用户可见目录 | 不限制导出（版权与服务条款风险较高） |
+| D4 | 谁实现 `rd_source_weread` | 按**方案 B**，由 `weread-app` 将 `libweread` 的章节数据适配为 `ibreader` 的 `rd_source_t` | 让 `libweread` 依赖 `ibreader`，或在 SDK 仓库内另建适配库 |
+
+### 依赖边界（D4）
+
+`inkbook` 定义持久化格式。`libweread` 和 `ibreader` 分别负责提供内容与显示内容，两者互不依赖。CLI 和下载器可以单独使用 `libweread`，本地阅读器也可以独立打开 `.ikb`。
+
+- `libweread` 提供目录、章节数据、缓存状态和进度同步能力。无论 `WR_WITH_IKB` 是否开启，其构建和公共头文件都不需要 `ibreader`。
+- `ibreader` 定义 `rd_source_t` 和 Provider 接口，管理阅读会话、分页、光栅化与通用预渲染。
+- `weread-app` 负责两侧的事件和类型转换。三种交付形态共享一个适配器，固件只接入宿主能力。若将来有第二个独立调用方需要复用这层适配，再评估单独拆库。
 
 ---
 
@@ -65,7 +72,7 @@
 
 ### 2.2 章节查找顺序（按章）
 
-打开章节 `uid` 时按以下顺序查找，任何一步命中即停止：
+`libweread` 按以下顺序解析指定账号、书籍和版本下的章节 `uid`。`weread-app` 的同步开章只读取可立即使用的内容。需要迁移、展开或联网时，按 §6.2 转到后台任务，避免阻塞翻页。
 
 1. `chapters/.../<uid>.ikc`：最新的展开结果；若置了 `HAS_MISSING_IMAGES`，仍然使用，但按 §2.4 安排后台补图。
 2. `book.ikb` 中该 `uid` 对应的**非缺章**条目（用 `ikb_find_chapter_by_uid`）。`book.ikb` 里的缺章占位不算命中，继续向下查找。
@@ -124,7 +131,7 @@
 
 ### 2.6 代码位置（D2）
 
-按建议默认，在 libweread 中新增可选模块 `src/ikc/wr_ikc.c`（`WR_WITH_IKB`）：
+`libweread` 计划通过 `WR_WITH_IKB` 提供可选格式模块 `src/ikc/wr_ikc.c`。以下签名仅说明数据层职责。
 
 ```c
 /* 由 .wrz 离线展开为 .ikc（TEXT_VERBATIM，JPEG/PNG 直通，缺图置 SOURCE_MISSING） */
@@ -139,7 +146,7 @@ wr_err_t wr_offline_wrc_to_ikc(wr_client_t *client, const wr_book_t *book, int32
 
 ### 2.7 FatFS 适配器与开机恢复
 
-`weread-firmware` 在宿主侧提供：
+`eink-firmware` 通过 `ibreader` 的 PAL 对接板级资源。
 
 1. **带互斥锁的 `ikb_io_t` FatFS 适配器**：把 `f_lseek + f_read` 封装为原子的 `read_at`，满足 `libikb` 无状态并发切片访问的契约（design.md §7.1）；
 2. **PSRAM 分配器 `ikb_alloc_t`**：`alloc` 映射到 `heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)`；`ikb_limits_t` 建议 `max_text_bytes = 512 KiB`、`max_image_raw_bytes = 2 MiB`、`max_spans = 65536`；
@@ -149,7 +156,7 @@ wr_err_t wr_offline_wrc_to_ikc(wr_client_t *client, const wr_book_t *book, int32
 
 ## 3. 已缓存章节合并为 `book.ikb`
 
-在离线管理面板中，用户可以把某本书当前已缓存的章节一键合并为 `book.ikb`：
+用户在 `weread-app` 离线管理面板发起合并，由 `libweread` 的可选格式模块调用 `libikb` 生成 `book.ikb`。
 
 - **章节结构对齐**：`.ikb` 的 `chapter_count` 必须等于 `toc.jsonl` 中的章节数，章节下标 `index = chapter_idx - 1`（WeRead `chapter_idx` 从 1 开始）。TOC 条目由 catalog 的层级生成。
 - **元数据**：`ikb_merge_begin()` 写入 `IKB_META_TITLE`、`IKB_META_AUTHOR`、`IKB_META_BOOK_ID`（WeRead `bookId`）、`IKB_META_SOURCE_VER`（WeRead `version`）。
@@ -162,6 +169,8 @@ wr_err_t wr_offline_wrc_to_ikc(wr_client_t *client, const wr_book_t *book, int32
 ## 4. WeRead 云端 UTF-16 进度同步
 
 WeRead 服务端通过 `POST /book/read` 同步章内阅读位置，`chapter_offset` 以 **UTF-16 码元**计（已核对 `weread.h` 中的 `wr_progress_update_t`）。
+
+`weread-app` 从阅读事件提取书籍、版本、章节 UID 和章内 UTF-8 字节偏移，交给 `libweread` 处理偏移换算、离线队列和云端同步。恢复时按相反方向换算，再由适配器构造 `rd_position_t`。页码随字体和版式变化，不用于跨设备定位。
 
 1. **写入规则**：从 `.wrz` 或 `.wrc` 展开 `.ikc` 时必须置 `TEXT_VERBATIM`，并严格遵守 §2.3 的映射。除插入的 `U+FFFC` 外，所有映射都保持 UTF-16 长度不变。
 2. **偏移换算**：本地 UTF-8 字节位置 `p` 换算为相对 libweread 纯文本流的 UTF-16 偏移（design.md §4.5）：
@@ -184,7 +193,7 @@ WeRead 服务端通过 `POST /book/read` 同步章内阅读位置，`chapter_off
 
 ### 5.1 宿主解码器注入
 
-直通图的 `ikc_decode_image()` 返回 `IKB_ERR_UNSUPPORTED`，由 `libreader` 调度宿主注入的 `rd_image_decoder_t`（design.md §8.4）。固件侧实现 `decode`，复用现有的 JPEG/PNG → L8 解码与降采样能力（见 §8 待核对项）。解码推迟到**实际翻到含图页时单张触发**，`rd_session` 的 2–4 张图片 LRU 兜底相邻翻页。
+直通图的 `ikc_decode_image()` 返回 `IKB_ERR_UNSUPPORTED`，由 `libreader` 调度宿主注入的 `rd_image_decoder_t`（design.md §8.4）。固件侧实现 `decode`，复用现有的 JPEG/PNG → L8 解码与降采样能力（见 §8）。解码推迟到**实际翻到含图页时单张触发**，`rd_session` 的 2–4 张图片 LRU 兜底相邻翻页。
 
 ### 5.2 可选后台转码（JPEG/PNG → `I4`）
 
@@ -193,7 +202,7 @@ WeRead 服务端通过 `POST /book/read` 同步章内阅读位置，`chapter_off
 
 ---
 
-## 6. 阶段 B & C：本地书库 `.ikb` 与 `libreader` 收敛
+## 6. 阶段 B & C：本地书库与微信读书共用 `ibreader`
 
 ### 6.1 阶段 B：本地书库原生支持 `.ikb`
 
@@ -205,7 +214,13 @@ WeRead 服务端通过 `POST /book/read` 同步章内阅读位置，`chapter_off
 
 ### 6.2 阶段 C：统一排版与软光栅管线
 
-- **内容源**：实现 `rd_source_weread`（`rd_source_t` 的 4 个回调），按 §2.2 的顺序查找章节；缺章返回 `IKB_ERR_NOT_FOUND`，并通知异步下载任务。
+1. `weread-app` 的 `rd_source_weread` 实现 `chapter_count`、`chapter_meta`、`open_chapter` 和 `close_chapter`。目录下标映射到章节 UID，缓存路径与格式选择由 `libweread` 管理。
+2. 目标章节尚未就绪时，`open_chapter` 返回 `IKB_ERR_NOT_FOUND`。阅读会话保留原位置并显示占位页。Provider 收到缺章事件后协调后台任务，合并重复请求。读取或校验失败单独报告。
+3. `libweread` 发布可读内容后，Provider 在 UI 线程核对文档实例和章节 UID。仅当前章触发重载。切书、关书或休眠前发起的过期任务不得刷新新会话。
+4. 先用本地样本跑通书架、选书、翻页、保存和重开，再验收缺章补全与换书后的迟到通知。详见 [weread-app 阅读集成与验收](https://github.com/PseudoPower/weread-app/blob/main/docs/reader-integration.md)。
+
+### 6.3 固件显示适配
+
 - **字体**：把固件现有的内置点阵字库、SD 卡字库与 TTF 封装为 `rd_font_t` / `rd_face_t`，用 `rd_face_t::prewarm` 对接现有的 TTF 预热逻辑。
 - **帧缓冲**：`rd_raster_page()` 直接输出 `I4`（`684×1216` 约 406 KiB）或 `I1`（约 102 KiB）帧缓冲给 EPD 驱动，并按 `rd_page_info_t.refresh_hint`（`RD_REFRESH_FAST` / `RD_REFRESH_GC16`）选择波形。
 
@@ -218,7 +233,7 @@ WeRead 服务端通过 `POST /book/read` 同步章内阅读位置，`chapter_off
 | **开章与翻页性能对比** | 同一本图文书（≥ 10 张插图）分别以 `.wrc`、直通 `.ikc`、预烘焙 `I4` 的 `.ikb` 测量 `read / img / layout / raster` 耗时 | `.ikc` 开章的 `img` 只含当前页（首页无图时为 0 ms）；预烘焙 `.ikb` 含图页的 `img` 耗时明显低于 JPEG 软件解码 |
 | **实测数据回填** | 采集 15 KiB / 30 KiB 正文 LZ4 解压、120 KiB `I4` 图解压、`684×1216 I4` 光栅化及 FatFS 读取的真实耗时 | 用实测值替换 design.md §3.3、§8.4、§10.1 中的全部估算值 |
 | **堆栈余量** | 记录任务 `stack_free`、`heap_internal` 与 `largest_psram` | 单章解析与排版无栈溢出，连续翻页 200 页无内存泄漏 |
-| **云端进度核对** | 含标题、软换行、块级图、行内图、脚注、列表的真书，在 470 与手机微信读书之间双向同步 | §4.3 各项口径确认；UTF-16 偏移完全吻合 |
+| **云端进度核对** | 含标题、软换行、块级图、行内图、脚注、列表的真书，在 470 与手机微信读书之间双向同步 | §4 第 3 项的各项口径确认；UTF-16 偏移完全吻合 |
 | **旧缓存迁移** | 用只含 `.wrc`、只含 `.wrt`、含 `.wrz` 三类旧缓存升级固件 | `.wrc` 章节离线可读并迁移为 `.ikc`；`.wrt` 章节仍可读；无章节丢失 |
 | **缺图修复** | 断网展开含图章节，再联网打开 | 首次显示 `alt` 占位；联网后自动补图并原子替换 `.ikc`，`HAS_MISSING_IMAGES` 清除 |
 | **删除清理** | 删除一本已合并 `book.ikb` 的书 | 版本目录内无 `book.ikb*` 残留；libweread 的进度 `.bak` 不受影响 |
@@ -226,11 +241,11 @@ WeRead 服务端通过 `POST /book/read` 同步章内阅读位置，`chapter_off
 
 ---
 
-## 8. `weread-firmware` 现状核对记录
+## 8. `eink-firmware` 迁移前核对记录
 
-以下涉及 `weread-firmware` 的实现事实已对照本地仓库源码核实：
+以下为原 `weread-firmware` 代码的核对记录，供迁移时对照。
 
-- `main/business/weread/weread_reading.cc`：`ToClientOffset` / `ToLocalOffset` 已实现纯文本 UTF-16 换算（`\n` 计 1、图片不计入），注意现有 `NormalizeText()` 会把连续换行折叠为单 `\n`，因此 §4.3 必须在 M4 用真书与服务端核对 `\n\n` 口径；
+- `main/business/weread/weread_reading.cc`：`ToClientOffset` / `ToLocalOffset` 已实现纯文本 UTF-16 换算（`\n` 计 1、图片不计入），注意现有 `NormalizeText()` 会把连续换行折叠为单 `\n`，因此 §4 第 3 项必须在 M4 用真书与服务端核对 `\n\n` 口径；
 - `main/business/weread/weread_service.cc`：旧 `.wrc` 流程开章阶段 `DecodeChapterImages` 一次性解码最多 32 张图（`kMaxDecodedChapterImages = 32`）；
 - `main/business/weread/weread_reading.cc`：旧 `RichCollector` 会向 `chapter.text` 拼接 `[注N]` 字面串；
 - `main/infra/image/image_decode.h` 与 `progressive_jpeg.cc`：现有 `DecodeImageToL8(blob, blob_len, max_w, max_h, ...)` 已支持渐进式 JPEG 与降采样；

@@ -1,6 +1,6 @@
 # InkBook (`inkbook`) 系统设计与格式规范 v1.0（正式冻结版 / r4）
 
-> **项目定位**：面向 **MCU / 墨水屏（E-Ink）阅读器** 的纯 C11 开源电子书技术栈，包含零依赖二进制格式库（`libikb`）、零依赖横排阅读排版与软光栅引擎（`libreader`）、默认参考阅读器（`ikb-render` CLI 与 SDL2 桌面仿真阅读器 `ikb-reader`）以及纯 C 转换/打包工具链。
+> **拆仓说明**　`inkbook` 面向 MCU 和墨水屏阅读器，维护零依赖的 C11 格式库 `libikb`、格式规范和转换工具。`libs/reader`、`apps/reader` 及对应测试已迁至 [ibreader](https://github.com/PseudoPower/ibreader)，参考程序现名为 `ibreader-render` 和 `ibreader`。下文保留 r4 冻结时的目录和命令名，当前构建方式见[本仓 README](../README.md) 和 [ibreader 架构文档](https://github.com/PseudoPower/ibreader/blob/main/docs/architecture.md)。
 
 > **状态**：**v1.0 已于 2026-12-29 正式拍板冻结**（基于 r4，依据 [design-r3-review.md](design-r3-review.md) 完成三轮评审与修订）；分阶段实施计划见 [implementation-plan.md](implementation-plan.md)，特定在线服务集成细节见 [integration-weread.md](integration-weread.md)。变更摘要见 [§12](#12-修订记录与待决问题)。
 
