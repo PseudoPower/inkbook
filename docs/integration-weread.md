@@ -226,7 +226,7 @@ WeRead 服务端通过 `POST /book/read` 同步章内阅读位置，`chapter_off
 
 ### 6.4 方案 B 复审与跨仓验收
 
-本轮复审确认 `libweread` 与 `ibreader` 互不依赖，`rd_source_weread` 位于 `weread-app`。主要偏差是固件仍独立编排在线业务。以下为待验收项，涉及多个仓库的场景应使用相互兼容的提交和子模块版本复测。
+首轮复审确认 `libweread` 与 `ibreader` 互不依赖，`rd_source_weread` 位于 `weread-app`。当时固件仍独立编排在线业务，现已迁移到通用 Provider。下表保留首轮验收口径，第二轮复核结果和分工见 §6.6。
 
 | 优先级 | 问题 | 主责与配合 | 跨仓通过条件 |
 |---|---|---|---|
@@ -246,6 +246,24 @@ WeRead 服务端通过 `POST /book/read` 同步章内阅读位置，`chapter_off
 
 - [x] 用 1,000 条索引记录验证顺序扫描。每条 32 B，按当前 256 B 分批实现，共 125 次索引读取。回调顺序与文件顺序一致，包含缺章占位。若改动分块大小，按相同口径重算读取上限。
 - [x] 分别注入索引 CRC 错误、CRC 正确但条目非法、读取中断，验证返回 `IKB_ERR_CRC`、`IKB_ERR_FORMAT` 和底层 I/O 错误。回调可能早于 CRC 校验结束，调用方只在整次扫描成功后发布结果。单条 UID 查询仍可独立使用。
+
+### 6.6 第二轮复核与跨仓分工
+
+复核基线为 `inkbook@1cce326`、`ibreader@f6c91c5`、`libweread@e9f6744`、`weread-app@ec06418`、`eink-firmware@67c94f2`。§6.4 中慢网翻页、SDK 独立构建已通过。登录退出和书架完整性仍有缺口，云端同步、补章导航、唤醒恢复与目录扫描的常规路径通过，新增边界见下表。六个问题均以模拟 HTTP 在桌面静态和动态入口各复现三轮。ABI 风险来自布局和加载逻辑检查。四个固件配置构建通过，设备行为待实机验证。
+
+按编号查阅 [宿主](https://github.com/PseudoPower/ibreader/blob/main/docs/architecture.md)、[协议与存储 SDK](https://github.com/PseudoPower/libweread/blob/main/docs/plan-b-acceptance.md)、[应用与插件](https://github.com/PseudoPower/weread-app/blob/main/docs/reader-integration.md) 和 [固件](https://github.com/PseudoPower/eink-firmware/blob/main/docs/weread-provider.md) 的具体用例。下表各行均待验收。
+
+| 编号 | 复现入口 | 主责与改进建议 | 跨仓通过条件 |
+|---|---|---|---|
+| P0-1 | 扫码确认请求阻塞时直接退出或卸载，跳过预先挂起 | `ibreader` 先通知取消再等待，`weread-app` 使旧请求失效 | 迟到响应产生的登录及书架请求均为零，卸载后无回调，再登录仅一条轮询链 |
+| P0-2 | 24 本分两批刷新，第二批返回 HTTP 200 空数组，重开只剩 20 本 | `weread-app` 按请求与响应 ID 集合验证完整性，再提交快照 | 缺项、重复顶替或等量错误 ID 不覆盖旧 24 本，离线重开一致，完整重试才更新 |
+| P1-1 | 甲书本地 610、远端 650，切至乙书后放行冲突并暂缓 | `weread-app` 隔离冲突对象和当前阅读会话 | 仍在乙书原页，甲书无自动 POST，冲突可稍后处理 |
+| P1-2 | 102 展开落盘后、UI 轮询前重开，UTF-16 的 600 被当作本地字节位置 | `libweread` 区分云端目标与本地字节位置，`weread-app` 重开时完成换算 | 中文样本在线及离线均恢复到包含字节 1187 的页，基线仍为 600，已有更新导航不被覆盖 |
+| P1-3 | 重挂成功后拒绝一次偏移转换事务，再重试 | `weread-app` 保留待恢复目标，`ibreader` 配合确认重载，固件验证存储失败 | 重试恢复原锚点，不重复下载或循环重载，挂载失败时零读卡 |
+| P2-1 | 损坏整书但保留独立 101、103，目录误报 0/7 | `libweread` 区分来源，`weread-app` 按独立验证结果展示 | 七章样本就绪 2/7，替换完好整书后恢复 3/7，正常千章扫描预算不变 |
+| ABI | 比较 `ibr_host_t` 新旧定义，64 位复核环境中 64 B 增至 72 B，均为 V1 | `ibreader` 明确兼容版本或协商机制，`weread-app` 同步插件声明 | 新旧宿主与插件四种组合有明确结果，不兼容时在初始化前拒绝，静态构建仍能恢复非零锚点 |
+
+**本仓对 P2-1 的验证**　在 [格式测试](../tests/test_format.c) 中保留可独立打开的 `101.ikc`，对另一个 `book.ikb` 分别破坏文件头、索引 CRC 或注入读错。独立文件的打开结果不应随整书错误变化。整书错误须沿用 §6.5 的返回值，校验结束前的回调结果不能充当已验证切片。缓存选择与徽标由上层负责，本轮未发现需要更改容器格式的证据。
 
 ---
 
