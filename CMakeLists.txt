@@ -63,7 +63,7 @@ target_include_directories(ikb
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/libs/ikb/src"
 )
 target_compile_options(ikb PRIVATE ${IKB_STRICT_WARN_FLAGS} -Wconversion)
-if(NOT IKB_SANITIZE AND NOT IKB_FUZZ)
+if(NOT IKB_SANITIZE AND NOT IKB_FUZZ AND NOT CMAKE_C_FLAGS MATCHES "fsanitize")
     target_compile_options(ikb PRIVATE -Wframe-larger-than=512)
 endif()
 
