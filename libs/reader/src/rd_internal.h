@@ -71,6 +71,12 @@ bool rd_is_fullwidth_punct(uint32_t cp);
 bool rd_is_word_letter(uint32_t cp);
 bool rd_is_ascii_digit(uint32_t cp);
 bool rd_is_combining_mark(uint32_t cp);
+/* Only internal apostrophes and numeric separators depend on the next
+ * scalar. Avoid decoding every other character twice during each pass. */
+static inline bool rd_word_needs_lookahead(uint32_t cp) {
+    return cp == 0x0027u || cp == 0x2019u || cp == 0x002Eu || cp == 0x002Cu;
+}
+
 bool rd_is_word_char_ctx(uint32_t cp, uint32_t prev_cp, bool has_prev,
                          uint32_t next_cp, bool has_next);
 bool rd_is_hyphen_break_ctx(uint32_t cp, uint32_t prev_cp, bool has_prev,
@@ -120,8 +126,14 @@ void rd_calc_block_image_box(const rd_layout_cfg_t *cfg,
                              bool *out_full_page,
                              bool *out_hidden);
 
+/* Layout already knows the paragraph. Standalone rendering passes NULL. */
+typedef struct {
+    uint32_t start, end;
+} rd_para_bounds_t;
+
 ikb_err_t rd_shape_line_ex(const rd_layout_t *layout, const rd_item_t *item,
-                           const rd_font_t *font, const rd_shape_cb_t *cb,
+                           const rd_font_t *font, const rd_para_bounds_t *para,
+                           const rd_shape_cb_t *cb,
                            void *ctx, rd_line_metrics_t *out_metrics);
 
 /* Internal page renderer supporting binary (I1) vs grayscale code-box decoration */
@@ -133,5 +145,8 @@ void rd_emit_alt_box(const rd_draw_ops_t *ops, void *ctx,
                      const rd_font_t *font, uint16_t base_size_px,
                      int16_t x, int16_t y, uint16_t w, uint16_t h,
                      const char *alt, uint16_t alt_len, bool is_inline);
+
+/* Attach the verified book cache or build an index owned by this session. */
+ikb_err_t rd_session_init_index(rd_session_t *s);
 
 #endif /* RD_INTERNAL_H */

@@ -37,6 +37,11 @@ ikb_err_t ikb_decode_cover(const ikb_reader_t *r, const ikb_alloc_t *scratch_all
                            ikb_pixel_fmt_t target_fmt, ikb_dither_t dither,
                            ikb_cover_hdr_t *out_hdr, void *out_pixels, size_t out_cap);
 
+/* Visit each entry during the same batched pass as ikb_verify_index().
+ * Entries are borrowed for the callback only. Discard all provisional
+ * results unless the full scan (including CRC and flags) returns IKB_OK. */
+typedef void (*ikb_index_cb)(uint32_t index, const ikb_chapter_entry_t *entry, void *ctx);
+ikb_err_t ikb_scan_index(const ikb_reader_t *r, ikb_index_cb visit, void *ctx);
 ikb_err_t ikb_verify_index(const ikb_reader_t *r);
 ikb_err_t ikb_verify_index_uids(const ikb_reader_t *r, const ikb_alloc_t *scratch_alloc);
 

@@ -1,8 +1,8 @@
 #include "rd_internal.h"
 
 /* -------------------------------------------------------------------------
- * Tokenized inline segment representation (heap-allocated working buffer;
- * keeps every stack frame < 384 B under -Wframe-larger-than=512).
+ * A token is consumed as soon as the line breaker sees its successor.
+ * Only cursors at candidate breaks are saved, even for a very long line.
  * ------------------------------------------------------------------------- */
 typedef enum {
     RD_TOK_CHAR        = 1,
@@ -14,8 +14,7 @@ typedef enum {
 
 #define RD_TOK_FLAG_NO_START        (1u << 0)
 #define RD_TOK_FLAG_NO_END          (1u << 1)
-#define RD_TOK_FLAG_CAN_BREAK_AFTER (1u << 2)
-#define RD_TOK_FLAG_HANGABLE        (1u << 3)
+#define RD_TOK_FLAG_HANGABLE        (1u << 2)
 
 typedef struct {
     uint32_t text_off;
@@ -27,16 +26,34 @@ typedef struct {
     uint8_t  flags;
 } rd_tok_t;
 
+/* A cursor describes the next unread token. Footnotes advance fn_cursor
+ * without advancing pos, so a saved cursor also works at a zero-byte marker. */
+typedef struct {
+    uint32_t pos;
+    uint32_t prev_scalar;
+    uint32_t prev_token_cp;
+    uint16_t fn_cursor;
+    uint16_t img_cursor;
+} rd_cursor_t;
+
+typedef struct {
+    rd_cursor_t after;
+    rd_tok_t    end;    /* last token after trimming trailing spaces */
+} rd_break_t;
+
+typedef struct {
+    rd_item_t  item;
+    rd_break_t earlier; /* previous legal break, for the orphan guard */
+    int16_t    avail_w;
+    bool       lone_cjk;
+} rd_line_t;
+
 typedef struct {
     rd_layout_t     *layout;
     const rd_font_t *font;
     const rd_face_t *normal_face;
-    rd_tok_t        *toks;
-    uint32_t         tok_count;
-    uint32_t         tok_cap;
-    rd_item_t       *seg_lines;
-    uint32_t         seg_line_count;
-    uint32_t         seg_line_cap;
+    rd_para_bounds_t para;
+    rd_line_t        lines[2]; /* pending and current, reused for every paragraph */
 
     int32_t          content_top;
     int32_t          content_bottom;
@@ -104,26 +121,6 @@ static ikb_err_t push_page_start(rd_layout_t *L, uint32_t start_item) {
         return err;
     }
     L->page_starts[L->page_count++] = start_item;
-    return IKB_OK;
-}
-
-static ikb_err_t push_tok(rd_build_ctx_t *B, const rd_tok_t *t) {
-    ikb_err_t err = grow_array(&B->layout->alloc, (void **)&B->toks, &B->tok_cap,
-                               B->tok_count + 1u, sizeof(rd_tok_t));
-    if (err != IKB_OK) {
-        return err;
-    }
-    B->toks[B->tok_count++] = *t;
-    return IKB_OK;
-}
-
-static ikb_err_t push_seg_line(rd_build_ctx_t *B, const rd_item_t *it) {
-    ikb_err_t err = grow_array(&B->layout->alloc, (void **)&B->seg_lines, &B->seg_line_cap,
-                               B->seg_line_count + 1u, sizeof(rd_item_t));
-    if (err != IKB_OK) {
-        return err;
-    }
-    B->seg_lines[B->seg_line_count++] = *it;
     return IKB_OK;
 }
 
@@ -416,14 +413,16 @@ static bool peek_next_seg_scalar(const uint8_t *text, uint32_t pos, uint32_t seg
  * Tokenize a hard line segment [seg_start, seg_end) (no '\n', no U+2028,
  * no block-level U+FFFC) and annotate legal line-break opportunities.
  * ------------------------------------------------------------------------- */
-static ikb_err_t tokenize_footnotes_at(rd_build_ctx_t *B,
-                                       uint32_t para_start, uint32_t pos,
-                                       uint32_t first_span_idx, uint8_t base_flags,
-                                       const rd_para_style_t *ps, const rd_face_t *base_face,
-                                       bool allow_fn_here, uint16_t *inout_fn_cursor) {
+static bool tokenize_footnotes_at(rd_build_ctx_t *B,
+                                    uint32_t para_start, uint32_t pos,
+                                    uint32_t first_span_idx, uint8_t base_flags,
+                                    const rd_para_style_t *ps, const rd_face_t *base_face,
+                                    bool allow_fn_here, uint16_t *inout_fn_cursor,
+                                    rd_tok_t *out) {
     rd_layout_t *L = B->layout;
     const ikc_chapter_view_t *view = L->view;
 
+    bool found = false;
     while (*inout_fn_cursor < view->footnote_count) {
         ikb_footnote_t fn;
         if (ikc_view_footnote(view, *inout_fn_cursor, &fn, NULL) != IKB_OK || fn.text_offset > pos) {
@@ -457,35 +456,26 @@ static ikb_err_t tokenize_footnotes_at(rd_build_ctx_t *B,
         if (total_fn_adv < 0) {
             total_fn_adv = 0;
         }
-        if (B->tok_count > 0u
-            && B->toks[B->tok_count - 1u].tok_kind == (uint8_t)RD_TOK_FOOTNOTE
-            && B->toks[B->tok_count - 1u].text_off == pos) {
-            int32_t merged = (int32_t)B->toks[B->tok_count - 1u].adv_w + total_fn_adv;
-            if (!ps->is_code && L->cfg.letter_gap != 0) {
-                merged += (int32_t)L->cfg.letter_gap;
-            }
-            B->toks[B->tok_count - 1u].adv_w = (int16_t)((merged > 32767) ? 32767 : merged);
+        if (found) {
+            total_fn_adv += out->adv_w;
+            if (!ps->is_code) total_fn_adv += L->cfg.letter_gap;
         } else {
-            rd_tok_t ft;
-            ft.text_off  = pos;
-            ft.cp        = mcps[0];
-            ft.adv_w     = (int16_t)((total_fn_adv > 32767) ? 32767 : total_fn_adv);
-            ft.byte_len  = 0u;
-            ft.tok_kind  = (uint8_t)RD_TOK_FOOTNOTE;
-            ft.unit_kind = (uint8_t)RD_UNIT_PUNCT;
-            ft.flags     = RD_TOK_FLAG_NO_START;
-            ikb_err_t err = push_tok(B, &ft);
-            if (err != IKB_OK) {
-                return err;
-            }
+            out->text_off  = pos;
+            out->cp        = mcps[0];
+            out->byte_len  = 0u;
+            out->tok_kind  = (uint8_t)RD_TOK_FOOTNOTE;
+            out->unit_kind = (uint8_t)RD_UNIT_PUNCT;
+            out->flags     = RD_TOK_FLAG_NO_START;
+            found = true;
         }
+        out->adv_w = (int16_t)((total_fn_adv > 32767) ? 32767 : total_fn_adv);
     }
-    return IKB_OK;
+    return found;
 }
 
-static ikb_err_t tokenize_inline_image_at(rd_build_ctx_t *B, uint32_t pos,
-                                          const rd_face_t *face,
-                                          uint16_t *inout_img_cursor) {
+static bool tokenize_inline_image_at(rd_build_ctx_t *B, uint32_t pos,
+                                       const rd_face_t *face,
+                                       uint16_t *inout_img_cursor, rd_tok_t *out) {
     rd_layout_t *L = B->layout;
     const ikc_chapter_view_t *view = L->view;
 
@@ -503,194 +493,99 @@ static ikb_err_t tokenize_inline_image_at(rd_build_ctx_t *B, uint32_t pos,
                 rd_calc_inline_image_box(&L->cfg, face, &img, &dw, &dh, &is_alt, &hidden);
                 (*inout_img_cursor)++;
                 if (!hidden && dw > 0u) {
-                    rd_tok_t itok;
-                    itok.text_off  = pos;
-                    itok.cp        = 0xFFFCu;
-                    itok.adv_w     = (int16_t)dw;
-                    itok.byte_len  = 3u;
-                    itok.tok_kind  = (uint8_t)RD_TOK_IMAGE;
-                    itok.unit_kind = (uint8_t)RD_UNIT_IMAGE;
-                    itok.flags     = 0u;
-                    return push_tok(B, &itok);
+                    out->text_off  = pos;
+                    out->cp        = 0xFFFCu;
+                    out->adv_w     = (int16_t)dw;
+                    out->byte_len  = 3u;
+                    out->tok_kind  = (uint8_t)RD_TOK_IMAGE;
+                    out->unit_kind = (uint8_t)RD_UNIT_IMAGE;
+                    out->flags     = 0u;
+                    return true;
                 }
             }
             break;
         }
         (*inout_img_cursor)++;
     }
-    return IKB_OK;
+    return false;
 }
 
-static void annotate_token_breaks(rd_build_ctx_t *B, bool is_code) {
-    for (uint32_t i = 0u; i + 1u < B->tok_count; i++) {
-        rd_tok_t *cur = &B->toks[i];
-        const rd_tok_t *nxt = &B->toks[i + 1u];
+typedef struct {
+    rd_build_ctx_t        *build;
+    const rd_para_style_t *style;
+    const rd_face_t       *base_face;
+    uint32_t               start, end;
+    uint32_t               first_span;
+    uint8_t                base_flags;
+    bool                   include_start_fn, include_end_fn;
+} rd_segment_t;
 
-        if (nxt->tok_kind == (uint8_t)RD_TOK_FOOTNOTE) {
-            continue;
-        }
-        if (is_code) {
-            cur->flags = (uint8_t)(cur->flags | RD_TOK_FLAG_CAN_BREAK_AFTER);
-            continue;
-        }
-        if (cur->tok_kind == (uint8_t)RD_TOK_SOFT_HYPHEN) {
-            if ((nxt->flags & RD_TOK_FLAG_NO_START) == 0u) {
-                cur->flags = (uint8_t)(cur->flags | RD_TOK_FLAG_CAN_BREAK_AFTER);
-            }
-            continue;
-        }
-        if (nxt->tok_kind == (uint8_t)RD_TOK_SOFT_HYPHEN) {
-            continue;
-        }
-        if (cur->unit_kind == (uint8_t)RD_UNIT_SPACE || nxt->unit_kind == (uint8_t)RD_UNIT_SPACE) {
-            uint32_t k = i + 1u;
-            while (k < B->tok_count && B->toks[k].unit_kind == (uint8_t)RD_UNIT_SPACE) {
-                k++;
-            }
-            if (k < B->tok_count && (B->toks[k].flags & RD_TOK_FLAG_NO_START) == 0u) {
-                cur->flags = (uint8_t)(cur->flags | RD_TOK_FLAG_CAN_BREAK_AFTER);
-            }
-            continue;
-        }
-        if ((cur->flags & RD_TOK_FLAG_NO_END) != 0u || (nxt->flags & RD_TOK_FLAG_NO_START) != 0u) {
-            continue;
-        }
-        if (rd_is_indivisible_pair(cur->cp, nxt->cp)) {
-            continue;
-        }
-        if (cur->unit_kind == (uint8_t)RD_UNIT_WORD && nxt->unit_kind == (uint8_t)RD_UNIT_WORD) {
-            continue;
-        }
-        if (cur->unit_kind == (uint8_t)RD_UNIT_WORD && (nxt->cp == 0x002Du || nxt->cp == 0x2010u)) {
-            continue;
-        }
-        if (cur->cp == 0x002Du || cur->cp == 0x2010u) {
-            bool prev_let = (i > 0u) && rd_is_word_letter(B->toks[i - 1u].cp);
-            bool next_let = rd_is_word_letter(nxt->cp);
-            if (!(prev_let && next_let) && nxt->unit_kind == (uint8_t)RD_UNIT_WORD) {
-                continue;
-            }
-        }
-        cur->flags = (uint8_t)(cur->flags | RD_TOK_FLAG_CAN_BREAK_AFTER);
-    }
-    if (B->tok_count > 0u) {
-        B->toks[B->tok_count - 1u].flags = (uint8_t)(B->toks[B->tok_count - 1u].flags | RD_TOK_FLAG_CAN_BREAK_AFTER);
-    }
-}
-
-static ikb_err_t tokenize_hard_segment(rd_build_ctx_t *B,
-                                       uint32_t para_start,
-                                       uint32_t seg_start, uint32_t seg_end,
-                                       const rd_para_style_t *ps,
-                                       bool include_start_fn,
-                                       bool include_end_fn) {
+static bool next_token(const rd_segment_t *seg, rd_cursor_t *cursor, rd_tok_t *tok) {
+    rd_build_ctx_t *B = seg->build;
     rd_layout_t *L = B->layout;
     const ikc_chapter_view_t *view = L->view;
     const uint8_t *text = (const uint8_t *)view->text;
+    const rd_para_style_t *ps = seg->style;
+    const uint32_t seg_end = seg->end;
 
-    B->tok_count = 0u;
-
-    uint8_t base_flags = (uint8_t)RD_STYLE_NORMAL;
-    if (ps->heading_level > 0u) {
-        base_flags = (uint8_t)((uint8_t)RD_STYLE_HEADING | (uint8_t)RD_STYLE_BOLD);
-    } else if (ps->is_code) {
-        base_flags = (uint8_t)RD_STYLE_CODE;
-    }
-    const rd_face_t *base_face = rd_resolve_face(B->font, L->cfg.base_size_px,
-                                                 base_flags, ps->heading_level, B->normal_face);
-    uint32_t first_span_idx = rd_lower_bound_span(view, para_start);
-    uint16_t fn_cursor      = rd_lower_bound_footnote(view, seg_start);
-    uint16_t img_cursor     = rd_lower_bound_image(view, seg_start);
-
-    uint32_t prev_scalar = 0u;
-    bool has_prev_scalar = false;
-    rd_tok_t tok;
-
-    uint32_t pos = seg_start;
     while (true) {
-        bool allow_fn_here = (pos > seg_start && pos < seg_end)
-                          || (pos == seg_start && include_start_fn)
-                          || (pos == seg_end && (seg_end > seg_start ? include_end_fn : include_start_fn));
-
-        ikb_err_t err = tokenize_footnotes_at(B, para_start, pos, first_span_idx,
-                                              base_flags, ps, base_face,
-                                              allow_fn_here, &fn_cursor);
-        if (err != IKB_OK) {
-            return err;
+        uint32_t pos = cursor->pos;
+        if (cursor->fn_cursor < view->footnote_count) {
+            bool allow = (pos == seg->start) ? seg->include_start_fn
+                                             : (pos != seg_end || seg->include_end_fn);
+            if (tokenize_footnotes_at(B, B->para.start, pos, seg->first_span,
+                                      seg->base_flags, ps, seg->base_face, allow,
+                                      &cursor->fn_cursor, tok)) {
+                return true;
+            }
         }
-        if (pos >= seg_end) {
-            break;
-        }
-
+        if (pos >= seg_end) return false;
         uint32_t cp = 0u;
         size_t adv_bytes = rd_utf8_decode_one(text + pos, (size_t)(seg_end - pos), &cp);
-        if (adv_bytes == 0u) {
-            break;
-        }
-        uint32_t next_pos = pos + (uint32_t)adv_bytes;
+        if (adv_bytes == 0u) return false;
+        cursor->pos += (uint32_t)adv_bytes;
+        if (rd_is_default_ignorable(cp)) continue;
 
-        if (rd_is_default_ignorable(cp)) {
-            pos = next_pos;
-            continue;
-        }
-
-        uint8_t style_flags = rd_inline_style_at(view, first_span_idx, pos, base_flags);
+        uint8_t style_flags = rd_inline_style_at(view, seg->first_span, pos, seg->base_flags);
         const rd_face_t *face = rd_resolve_face(B->font, L->cfg.base_size_px,
-                                                style_flags, ps->heading_level, base_face);
-
-        if (cp == 0x00ADu) {
-            int16_t hy_adv = (face != NULL && face->measure_advance != NULL)
-                           ? face->measure_advance(face->ctx, 0x002Du)
-                           : (int16_t)(L->normal_em_width / 2);
-            tok.text_off  = pos;
-            tok.cp        = cp;
-            tok.adv_w     = hy_adv;
-            tok.byte_len  = (uint8_t)adv_bytes;
-            tok.tok_kind  = (uint8_t)RD_TOK_SOFT_HYPHEN;
-            tok.unit_kind = (uint8_t)RD_UNIT_PUNCT;
-            tok.flags     = RD_TOK_FLAG_NO_START;
-            err = push_tok(B, &tok);
-            if (err != IKB_OK) {
-                return err;
-            }
-            pos = next_pos;
+                                                style_flags, ps->heading_level, seg->base_face);
+        if (cp == 0xFFFCu) {
+            cursor->prev_scalar = 0u;
+            if (tokenize_inline_image_at(B, pos, face, &cursor->img_cursor, tok)) return true;
             continue;
         }
 
+        tok->text_off = pos;
+        tok->cp = cp;
+        tok->byte_len = (uint8_t)adv_bytes;
+        if (cp == 0x00ADu) {
+            tok->adv_w = (face != NULL && face->measure_advance != NULL)
+                       ? face->measure_advance(face->ctx, 0x002Du)
+                       : (int16_t)(L->normal_em_width / 2);
+            tok->tok_kind = (uint8_t)RD_TOK_SOFT_HYPHEN;
+            tok->unit_kind = (uint8_t)RD_UNIT_PUNCT;
+            tok->flags = RD_TOK_FLAG_NO_START;
+            return true;
+        }
+
+        uint32_t prev_scalar = cursor->prev_scalar;
+        bool has_prev_scalar = prev_scalar != 0u;
+        cursor->prev_scalar = cp;
         if (cp == 0x0009u) {
             int16_t sp_w = (face != NULL && face->measure_advance != NULL)
                          ? face->measure_advance(face->ctx, 0x0020u)
                          : (int16_t)(L->normal_em_width / 2);
             if (sp_w <= 0) sp_w = 8;
-            tok.text_off  = pos;
-            tok.cp        = cp;
-            tok.adv_w     = (int16_t)(sp_w * 4);
-            tok.byte_len  = (uint8_t)adv_bytes;
-            tok.tok_kind  = (uint8_t)RD_TOK_TAB;
-            tok.unit_kind = (uint8_t)RD_UNIT_TAB;
-            tok.flags     = 0u;
-            err = push_tok(B, &tok);
-            if (err != IKB_OK) {
-                return err;
-            }
-            prev_scalar     = cp;
-            has_prev_scalar = true;
-            pos             = next_pos;
-            continue;
-        }
-
-        if (cp == 0xFFFCu) {
-            err = tokenize_inline_image_at(B, pos, face, &img_cursor);
-            if (err != IKB_OK) {
-                return err;
-            }
-            has_prev_scalar = false;
-            pos = next_pos;
-            continue;
+            tok->adv_w = (int16_t)(sp_w * 4);
+            tok->tok_kind = (uint8_t)RD_TOK_TAB;
+            tok->unit_kind = (uint8_t)RD_UNIT_TAB;
+            tok->flags = 0u;
+            return true;
         }
 
         uint32_t next_scalar = 0u;
-        bool has_next_scalar = peek_next_seg_scalar(text, next_pos, seg_end, &next_scalar);
+        bool has_next_scalar = rd_word_needs_lookahead(cp)
+                            && peek_next_seg_scalar(text, cursor->pos, seg_end, &next_scalar);
 
         uint8_t ukind = (uint8_t)RD_UNIT_PUNCT;
         if (cp == 0x0020u) {
@@ -714,141 +609,175 @@ static ikb_err_t tokenize_hard_segment(rd_build_ctx_t *B,
         int16_t adv = (face != NULL && face->measure_advance != NULL)
                     ? face->measure_advance(face->ctx, cp)
                     : L->normal_em_width;
-        tok.text_off  = pos;
-        tok.cp        = cp;
-        tok.adv_w     = adv;
-        tok.byte_len  = (uint8_t)adv_bytes;
-        tok.tok_kind  = (uint8_t)RD_TOK_CHAR;
-        tok.unit_kind = ukind;
-        tok.flags     = tflags;
-        err = push_tok(B, &tok);
-        if (err != IKB_OK) {
-            return err;
-        }
-
-        prev_scalar     = cp;
-        has_prev_scalar = true;
-        pos             = next_pos;
+        tok->adv_w = adv;
+        tok->tok_kind = (uint8_t)RD_TOK_CHAR;
+        tok->unit_kind = ukind;
+        tok->flags = tflags;
+        return true;
     }
-
-    annotate_token_breaks(B, ps->is_code);
-    return IKB_OK;
 }
 
-/* Measure token slice [t0 .. t1] (inclusive) matching shape_step_unit() 1-to-1 */
-static int32_t measure_token_slice(const rd_build_ctx_t *B,
-                                   uint32_t t0, uint32_t t1,
-                                   bool is_code, bool *out_ends_with_shy) {
-    const rd_layout_t *L = B->layout;
-    int32_t cur_dx = 0;
-    uint8_t prev_unit = (uint8_t)RD_UNIT_NONE;
-    bool has_prev = false;
+/* Resolve a whole run of spaces once; every potential break in the run
+ * depends on whether the following non-space may start a line. */
+static bool after_spaces_allowed(const rd_segment_t *seg, rd_cursor_t probe) {
+    rd_tok_t t;
+    while (next_token(seg, &probe, &t)) {
+        if (t.unit_kind != RD_UNIT_SPACE) return (t.flags & RD_TOK_FLAG_NO_START) == 0u;
+    }
+    return false;
+}
 
-    /* Trim trailing spaces in non-code mode */
-    uint32_t eff_end = t1;
-    if (!is_code) {
-        while (eff_end > t0 && B->toks[eff_end].unit_kind == (uint8_t)RD_UNIT_SPACE) {
-            eff_end--;
-        }
-        if (eff_end == t0 && B->toks[t0].unit_kind == (uint8_t)RD_UNIT_SPACE) {
-            if (out_ends_with_shy != NULL) {
-                *out_ends_with_shy = false;
-            }
-            return 0;
+static bool can_break_after(bool code, uint32_t prev_cp, const rd_tok_t *cur,
+                            const rd_tok_t *next, bool space_run_ok) {
+    if (next == NULL) return true;
+    if (next->tok_kind == RD_TOK_FOOTNOTE) return false;
+    if (code) return true;
+    if (cur->tok_kind == RD_TOK_SOFT_HYPHEN) return (next->flags & RD_TOK_FLAG_NO_START) == 0u;
+    if (next->tok_kind == RD_TOK_SOFT_HYPHEN) return false;
+    if (next->unit_kind == RD_UNIT_SPACE) return space_run_ok;
+    if ((next->flags & RD_TOK_FLAG_NO_START) != 0u) return false;
+    if (cur->unit_kind == RD_UNIT_SPACE) return true;
+    if ((cur->flags & RD_TOK_FLAG_NO_END) != 0u || rd_is_indivisible_pair(cur->cp, next->cp)) {
+        return false;
+    }
+    if (cur->unit_kind == RD_UNIT_WORD
+        && (next->unit_kind == RD_UNIT_WORD || next->cp == 0x002Du || next->cp == 0x2010u)) {
+        return false;
+    }
+    if ((cur->cp == 0x002Du || cur->cp == 0x2010u) && next->unit_kind == RD_UNIT_WORD) {
+        return rd_is_word_letter(prev_cp) && rd_is_word_letter(next->cp);
+    }
+    return true;
+}
+
+/* Advance in pixels, before justification. A soft hyphen is measured only
+ * as a possible line ending; the unbroken run keeps its previous width. */
+static int64_t advance_token(const rd_segment_t *seg, const rd_tok_t *tk,
+                             uint8_t prev, int64_t dx) {
+    const rd_layout_t *L = seg->build->layout;
+    if (tk->tok_kind == RD_TOK_TAB) {
+        int32_t tab_px = (tk->adv_w > 0) ? tk->adv_w : 32;
+        return ((dx / tab_px) + 1) * tab_px;
+    }
+    if (prev != RD_UNIT_NONE && prev != RD_UNIT_TAB && !seg->style->is_code) {
+        dx += L->cfg.letter_gap;
+        if (dx < 0) dx = 0;
+        if ((prev == RD_UNIT_CJK && tk->unit_kind == RD_UNIT_WORD)
+            || (prev == RD_UNIT_WORD && tk->unit_kind == RD_UNIT_CJK)) {
+            dx += L->eff_cjk_latin_gap;
         }
     }
+    return dx + ((tk->adv_w > 0) ? tk->adv_w : 0);
+}
 
-    bool ends_shy = (B->toks[eff_end].tok_kind == (uint8_t)RD_TOK_SOFT_HYPHEN);
-    if (out_ends_with_shy != NULL) {
-        *out_ends_with_shy = ends_shy;
+static void set_line_end(rd_item_t *item, const rd_tok_t *end, bool is_code, uint32_t min_end) {
+    uint32_t off = end->text_off + end->byte_len;
+    if (off < min_end) off = min_end;
+    item->text_len = (!is_code && end->unit_kind == RD_UNIT_SPACE) ? 0u : off - item->text_offset;
+    item->flags &= (uint8_t)~(RD_ITEM_FLAG_INC_END_FN | RD_ITEM_FLAG_SOFT_HYPHEN);
+    if (item->text_len > 0u && end->tok_kind == RD_TOK_FOOTNOTE) {
+        item->flags |= RD_ITEM_FLAG_INC_END_FN;
+    }
+    if (end->tok_kind == RD_TOK_SOFT_HYPHEN) item->flags |= RD_ITEM_FLAG_SOFT_HYPHEN;
+}
+
+/* Keep just the best fit and the preceding legal boundary. The cursor
+ * contains all context necessary to replay a word that overflowed. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline)) /* Keep the scan and pagination frames separate on small stacks. */
+#endif
+static bool break_line(const rd_segment_t *seg, rd_cursor_t *cursor, rd_line_t *line,
+                       int16_t avail_w, int32_t hang_px, bool first_line) {
+    const bool code = seg->style->is_code;
+    rd_cursor_t after = *cursor;
+    rd_tok_t cur;
+    for (;;) {
+        if (!next_token(seg, &after, &cur)) return false;
+        if (code || first_line || cur.unit_kind != RD_UNIT_SPACE) break;
+        after.prev_token_cp = cur.cp;
     }
 
-    for (uint32_t i = t0; i <= eff_end; i++) {
-        const rd_tok_t *tk = &B->toks[i];
-        if (tk->tok_kind == (uint8_t)RD_TOK_SOFT_HYPHEN && i < eff_end) {
-            continue;
+    memset(line, 0, sizeof(*line));
+    line->avail_w = avail_w;
+    line->item.kind = RD_ITEM_TEXT_LINE;
+    line->item.quote_depth = seg->style->quote_depth;
+    line->item.heading_level = seg->style->heading_level;
+    line->item.text_offset = cur.text_off;
+    if (code) line->item.flags |= RD_ITEM_FLAG_CODE_BLOCK;
+    if (cur.tok_kind == RD_TOK_FOOTNOTE) line->item.flags |= RD_ITEM_FLAG_INC_START_FN;
+
+    bool first = true;
+    bool have_break = false;
+    bool at_end = false;
+    bool space_run_ok = !code && cur.unit_kind == RD_UNIT_SPACE && after_spaces_allowed(seg, after);
+    uint8_t prev_unit = RD_UNIT_NONE;
+    int64_t dx = 0;
+    uint32_t cjk = 0u; /* 0, 1, or 2 for any line ineligible for the orphan rule */
+    rd_tok_t end = cur;
+    rd_break_t legal = {0};
+    rd_break_t chosen = {0};
+    for (;;) {
+        uint32_t prev_cp = after.prev_token_cp;
+        after.prev_token_cp = cur.cp;
+        rd_cursor_t after_next = after;
+        rd_tok_t next;
+        bool more = next_token(seg, &after_next, &next);
+        if (!code && more && next.unit_kind == RD_UNIT_SPACE && cur.unit_kind != RD_UNIT_SPACE) {
+            space_run_ok = after_spaces_allowed(seg, after_next);
         }
-        if (tk->tok_kind == (uint8_t)RD_TOK_TAB) {
-            int32_t tab_px = (tk->adv_w > 0) ? (int32_t)tk->adv_w : 32;
-            cur_dx    = ((cur_dx / tab_px) + 1) * tab_px;
-            has_prev  = true;
-            prev_unit = (uint8_t)RD_UNIT_TAB;
-            continue;
-        }
-        if (has_prev && prev_unit != (uint8_t)RD_UNIT_TAB) {
-            if (!is_code && L->cfg.letter_gap != 0) {
-                cur_dx += (int32_t)L->cfg.letter_gap;
-                if (cur_dx < 0) cur_dx = 0;
-            }
-            if (!is_code && L->eff_cjk_latin_gap > 0) {
-                bool cw = (prev_unit == (uint8_t)RD_UNIT_CJK && tk->unit_kind == (uint8_t)RD_UNIT_WORD)
-                       || (prev_unit == (uint8_t)RD_UNIT_WORD && tk->unit_kind == (uint8_t)RD_UNIT_CJK);
-                if (cw) {
-                    cur_dx += (int32_t)L->eff_cjk_latin_gap;
+        bool legal_here = can_break_after(code, prev_cp, &cur, more ? &next : NULL, space_run_ok);
+        bool shy = cur.tok_kind == RD_TOK_SOFT_HYPHEN;
+        bool space = !code && cur.unit_kind == RD_UNIT_SPACE;
+        int64_t next_dx = advance_token(seg, &cur, prev_unit, dx);
+        int32_t limit = avail_w;
+        if (legal_here && (cur.flags & RD_TOK_FLAG_HANGABLE) != 0u) limit += hang_px;
+
+        if (!shy && !space && next_dx > limit) {
+            if (first) {
+                /* Make progress even if a single glyph is wider than the viewport. */
+                chosen.after = after;
+                chosen.end = cur;
+                at_end = !more;
+                if (more && next.tok_kind == RD_TOK_FOOTNOTE) {
+                    after_next.prev_token_cp = next.cp;
+                    chosen.after = after_next;
+                    chosen.end = next;
+                    if (code) at_end = !next_token(seg, &after_next, &next);
                 }
+                line->lone_cjk = cur.unit_kind == RD_UNIT_CJK;
             }
+            break;
         }
-        cur_dx   += (tk->adv_w > 0) ? (int32_t)tk->adv_w : 0;
-        has_prev  = true;
-        prev_unit = tk->unit_kind;
-    }
-    return cur_dx;
-}
+        if (!space) end = cur;
+        if (cur.unit_kind == RD_UNIT_WORD || cur.tok_kind == RD_TOK_IMAGE) cjk = 2u;
+        else if (cur.unit_kind == RD_UNIT_CJK && cjk < 2u) cjk++;
 
-static void build_item_from_tok_range(const rd_build_ctx_t *B,
-                                      uint32_t t0, uint32_t t1,
-                                      uint32_t seg_end_off,
-                                      int16_t line_x0,
-                                      const rd_para_style_t *ps,
-                                      bool is_para_start_line,
-                                      rd_item_t *out_it) {
-    memset(out_it, 0, sizeof(*out_it));
-    out_it->kind          = (uint8_t)RD_ITEM_TEXT_LINE;
-    out_it->x             = line_x0;
-    out_it->quote_depth   = ps->quote_depth;
-    out_it->heading_level = ps->heading_level;
-
-    uint8_t flags = 0u;
-    if (ps->is_code) {
-        flags = (uint8_t)(flags | RD_ITEM_FLAG_CODE_BLOCK);
-    }
-    if (is_para_start_line) {
-        flags = (uint8_t)(flags | RD_ITEM_FLAG_PARA_START);
-    }
-
-    uint32_t eff_end = t1;
-    if (!ps->is_code) {
-        while (eff_end > t0 && B->toks[eff_end].unit_kind == (uint8_t)RD_UNIT_SPACE) {
-            eff_end--;
+        bool fits_break = legal_here && (!shy || next_dx <= avail_w);
+        if (fits_break || first || (!have_break && !shy && next_dx <= avail_w)) {
+            chosen.after = after;
+            chosen.end = end;
+            line->earlier = legal;
+            line->lone_cjk = cjk == 1u;
+            if (fits_break) have_break = true;
+            at_end = !more;
         }
+        if (legal_here) {
+            legal.after = after;
+            legal.end = end;
+        }
+        if (!shy) {
+            dx = next_dx;
+            prev_unit = cur.unit_kind;
+        }
+        if (!more) break;
+        after = after_next;
+        cur = next;
+        first = false;
     }
-
-    if (!ps->is_code && eff_end == t0 && B->toks[t0].unit_kind == (uint8_t)RD_UNIT_SPACE) {
-        out_it->text_offset = B->toks[t0].text_off;
-        out_it->text_len    = 0u;
-        out_it->flags       = flags;
-        return;
-    }
-
-    uint32_t start_off = B->toks[t0].text_off;
-    uint32_t end_off   = B->toks[eff_end].text_off + (uint32_t)B->toks[eff_end].byte_len;
-    if (eff_end + 1u == B->tok_count && t1 + 1u == B->tok_count && ps->is_code) {
-        end_off = seg_end_off;
-    }
-
-    if (B->toks[t0].tok_kind == (uint8_t)RD_TOK_FOOTNOTE) {
-        flags = (uint8_t)(flags | RD_ITEM_FLAG_INC_START_FN);
-    }
-    if (end_off > start_off && B->toks[eff_end].tok_kind == (uint8_t)RD_TOK_FOOTNOTE) {
-        flags = (uint8_t)(flags | RD_ITEM_FLAG_INC_END_FN);
-    }
-    if (B->toks[eff_end].tok_kind == (uint8_t)RD_TOK_SOFT_HYPHEN) {
-        flags = (uint8_t)(flags | RD_ITEM_FLAG_SOFT_HYPHEN);
-    }
-
-    out_it->text_offset = start_off;
-    out_it->text_len    = end_off - start_off;
-    out_it->flags       = flags;
+    /* Code lines retain even trailing default-ignorable scalars. */
+    set_line_end(&line->item, &chosen.end, code, code && at_end ? seg->end : 0u);
+    *cursor = chosen.after;
+    return true;
 }
 
 static void finalize_text_item(rd_build_ctx_t *B,
@@ -863,7 +792,7 @@ static void finalize_text_item(rd_build_ctx_t *B,
     it->extra_px = 0;
 
     rd_line_metrics_t m;
-    if (rd_shape_line_ex(L, it, B->font, NULL, NULL, &m) != IKB_OK) {
+    if (rd_shape_line_ex(L, it, B->font, &B->para, NULL, NULL, &m) != IKB_OK) {
         it->h = L->normal_line_height;
         it->w = 0;
         return;
@@ -882,7 +811,7 @@ static void finalize_text_item(rd_build_ctx_t *B,
         it->flags    = (uint8_t)(it->flags | RD_ITEM_FLAG_JUSTIFY);
         it->extra_px = (int16_t)slack;
         rd_line_metrics_t jm;
-        if (rd_shape_line_ex(L, it, B->font, NULL, NULL, &jm) == IKB_OK) {
+        if (rd_shape_line_ex(L, it, B->font, &B->para, NULL, NULL, &jm) == IKB_OK) {
             it->w = jm.total_w;
         } else {
             it->w = line_avail_w;
@@ -898,40 +827,47 @@ static void finalize_text_item(rd_build_ctx_t *B,
     }
 }
 
-/* -------------------------------------------------------------------------
- * Break a hard segment into lines, apply avoid_lone_last_char with 3 guards,
- * and place finalized lines onto pages.
- * ------------------------------------------------------------------------- */
-typedef struct {
-    uint32_t t0;
-    uint32_t t1;
-    int16_t  x0;
-    int16_t  avail_w;
-    bool     is_first;
-} rd_line_span_t;
-
-static bool is_lone_last_cjk_slice(const rd_build_ctx_t *B, uint32_t t0, uint32_t t1) {
-    uint32_t cjk_count = 0u;
-    for (uint32_t i = t0; i <= t1; i++) {
-        const rd_tok_t *tk = &B->toks[i];
-        if (tk->tok_kind == (uint8_t)RD_TOK_IMAGE) {
-            return false;
-        }
-        if (tk->unit_kind == (uint8_t)RD_UNIT_WORD) {
-            return false;
-        }
-        if (tk->unit_kind == (uint8_t)RD_UNIT_CJK) {
-            cjk_count++;
-            if (cjk_count > 1u) {
-                return false;
-            }
-        }
+/* Only the last two lines can be changed by the orphan rule. Re-measure
+ * the candidate using the same shaper as the final lines. */
+static void rebalance_last_lines(const rd_segment_t *seg, rd_line_t *prev,
+                                 rd_line_t *last, int32_t hang_px) {
+    const rd_break_t *br = &prev->earlier;
+    if (br->end.tok_kind == 0u || (br->end.flags & RD_TOK_FLAG_NO_END) != 0u) {
+        return;
     }
-    return (cjk_count == 1u);
+    rd_build_ctx_t *B = seg->build;
+    rd_item_t left = prev->item;
+    set_line_end(&left, &br->end, false, 0u);
+    rd_line_metrics_t m;
+    if (rd_shape_line_ex(B->layout, &left, B->font, &B->para, NULL, NULL, &m) != IKB_OK) return;
+    int32_t slack = (int32_t)prev->avail_w - m.total_w;
+    if (slack < 0 || slack * 100 > (int32_t)prev->avail_w * 35) return;
+
+    rd_cursor_t cursor = br->after;
+    rd_tok_t first;
+    do {
+        if (!next_token(seg, &cursor, &first)) return;
+    } while (first.unit_kind == RD_UNIT_SPACE);
+    rd_item_t right = last->item;
+    if (first.text_off > right.text_offset) return;
+    right.text_len += right.text_offset - first.text_off;
+    right.text_offset = first.text_off;
+    right.flags &= (uint8_t)~RD_ITEM_FLAG_INC_START_FN;
+    if (first.tok_kind == RD_TOK_FOOTNOTE) right.flags |= RD_ITEM_FLAG_INC_START_FN;
+    if (rd_shape_line_ex(B->layout, &right, B->font, &B->para, NULL, NULL, &m) != IKB_OK
+        || m.total_w > (int32_t)last->avail_w + hang_px) return;
+    prev->item = left;
+    last->item = right;
+}
+
+static ikb_err_t place_line(const rd_segment_t *seg, rd_line_t *line,
+                             int32_t gap, bool justify) {
+    finalize_text_item(seg->build, &line->item, line->item.x, line->avail_w,
+                       seg->style, justify);
+    return place_vertical_item(seg->build, line->item, gap);
 }
 
 static ikb_err_t layout_hard_segment(rd_build_ctx_t *B,
-                                     uint32_t para_start,
                                      uint32_t seg_start, uint32_t seg_end,
                                      const rd_para_style_t *ps,
                                      int16_t block_x0, int16_t block_avail_w,
@@ -942,245 +878,72 @@ static ikb_err_t layout_hard_segment(rd_build_ctx_t *B,
                                      bool inc_start_fn,
                                      bool inc_end_fn) {
     rd_layout_t *L = B->layout;
+    uint8_t flags = RD_STYLE_NORMAL;
+    if (ps->heading_level > 0u) flags = RD_STYLE_HEADING | RD_STYLE_BOLD;
+    else if (ps->is_code) flags = RD_STYLE_CODE;
+    rd_segment_t seg = {
+        .build = B, .style = ps, .start = seg_start, .end = seg_end,
+        .first_span = rd_lower_bound_span(L->view, B->para.start),
+        .include_start_fn = inc_start_fn, .include_end_fn = inc_end_fn,
+        .base_flags = flags,
+        .base_face = rd_resolve_face(B->font, L->cfg.base_size_px, flags, ps->heading_level,
+                                     B->normal_face)
+    };
+    rd_cursor_t cursor = {
+        .pos = seg_start,
+        .fn_cursor = rd_lower_bound_footnote(L->view, seg_start),
+        .img_cursor = rd_lower_bound_image(L->view, seg_start)
+    };
 
-    ikb_err_t err = tokenize_hard_segment(B, para_start, seg_start, seg_end, ps, inc_start_fn, inc_end_fn);
-    if (err != IKB_OK) {
-        return err;
-    }
+    int32_t hang_px = ((int32_t)L->normal_em_width * 35) / 100;
+    if (!L->cfg.hang_punct || ps->is_code || L->cfg.margin_right < hang_px) hang_px = 0;
 
-    if (B->tok_count == 0u) {
-        /* Explicit empty segment (e.g. between two U+2028 soft line breaks) */
-        rd_item_t blank;
-        memset(&blank, 0, sizeof(blank));
-        blank.text_offset   = seg_start;
-        blank.text_len      = 0u;
-        blank.x             = block_x0;
-        blank.w             = 0;
-        blank.h             = L->normal_line_height;
-        blank.kind          = (uint8_t)RD_ITEM_TEXT_LINE;
-        blank.flags         = ps->is_code ? RD_ITEM_FLAG_CODE_BLOCK : 0u;
-        blank.quote_depth   = ps->quote_depth;
-        blank.heading_level = ps->heading_level;
-        return place_vertical_item(B, blank, first_line_gap_before);
-    }
+    rd_line_t *pending = &B->lines[0];
+    rd_line_t *current = &B->lines[1];
+    int32_t gap = first_line_gap_before;
+    bool first = true;
+    for (;;) {
+        int16_t indent = (first && first_line_indent > 0 && first_line_indent < block_avail_w)
+                       ? first_line_indent : 0;
+        int16_t avail = (int16_t)(block_avail_w - indent);
+        if (avail < 1) avail = 1;
+        if (!break_line(&seg, &cursor, current, avail, hang_px, first)) break;
+        current->item.x = (int16_t)(block_x0 + indent);
+        if (first && is_para_first_seg) current->item.flags |= RD_ITEM_FLAG_PARA_START;
 
-    int32_t hang_px = 0;
-    int32_t hang_max = ((int32_t)L->normal_em_width * 35) / 100;
-    if (L->cfg.hang_punct && !ps->is_code && (int32_t)L->cfg.margin_right >= hang_max) {
-        hang_px = hang_max;
-    }
-
-    B->seg_line_count = 0u;
-    rd_line_span_t prev_span = { 0u, 0u, 0, 0, false };
-    rd_line_span_t last_span = { 0u, 0u, 0, 0, false };
-
-    uint32_t cursor = 0u;
-    bool first_line = true;
-
-    while (cursor < B->tok_count) {
-        if (!ps->is_code && !first_line) {
-            while (cursor < B->tok_count && B->toks[cursor].unit_kind == (uint8_t)RD_UNIT_SPACE) {
-                cursor++;
+        if (!first) {
+            /* A trailing run of spaces doesn't produce another line. */
+            if (L->cfg.avoid_lone_last_char && !ps->is_code && ps->heading_level == 0u
+                && !is_soft_break_end && current->lone_cjk) {
+                rd_cursor_t look = cursor;
+                rd_tok_t t;
+                bool more;
+                do {
+                    more = next_token(&seg, &look, &t);
+                } while (more && t.unit_kind == RD_UNIT_SPACE);
+                if (!more) rebalance_last_lines(&seg, pending, current, hang_px);
             }
-            if (cursor >= B->tok_count) {
-                break;
-            }
+            ikb_err_t err = place_line(&seg, pending, gap, true);
+            if (err != IKB_OK) return err;
+            gap = L->eff_line_gap;
         }
-
-        int16_t indent = (first_line && first_line_indent > 0 && first_line_indent < block_avail_w)
-                       ? first_line_indent
-                       : 0;
-        int16_t lx0 = (int16_t)(block_x0 + indent);
-        int16_t lav = (int16_t)(block_avail_w - indent);
-        if (lav < 1) {
-            lav = 1;
-        }
-
-        /* Incremental scan matching measure_token_slice() */
-        int32_t cur_dx = 0;
-        uint8_t prev_unit = (uint8_t)RD_UNIT_NONE;
-        bool has_prev = false;
-
-        bool have_break = false;
-        uint32_t best_t1 = cursor;
-        uint32_t fallback_t1 = cursor;
-
-        for (uint32_t i = cursor; i < B->tok_count; i++) {
-            const rd_tok_t *tk = &B->toks[i];
-
-            if (tk->tok_kind == (uint8_t)RD_TOK_SOFT_HYPHEN) {
-                if ((tk->flags & RD_TOK_FLAG_CAN_BREAK_AFTER) != 0u) {
-                    int32_t shy_dx = cur_dx;
-                    if (has_prev && prev_unit != (uint8_t)RD_UNIT_TAB && !ps->is_code && L->cfg.letter_gap != 0) {
-                        shy_dx += (int32_t)L->cfg.letter_gap;
-                        if (shy_dx < 0) shy_dx = 0;
-                    }
-                    shy_dx += (tk->adv_w > 0) ? (int32_t)tk->adv_w : 0;
-                    if (shy_dx <= (int32_t)lav) {
-                        have_break = true;
-                        best_t1    = i;
-                    }
-                }
-                continue;
-            }
-
-            int32_t next_dx = cur_dx;
-            if (tk->tok_kind == (uint8_t)RD_TOK_TAB) {
-                int32_t tab_px = (tk->adv_w > 0) ? (int32_t)tk->adv_w : 32;
-                next_dx = ((next_dx / tab_px) + 1) * tab_px;
-            } else {
-                if (has_prev && prev_unit != (uint8_t)RD_UNIT_TAB) {
-                    if (!ps->is_code && L->cfg.letter_gap != 0) {
-                        next_dx += (int32_t)L->cfg.letter_gap;
-                        if (next_dx < 0) next_dx = 0;
-                    }
-                    if (!ps->is_code && L->eff_cjk_latin_gap > 0) {
-                        bool cw = (prev_unit == (uint8_t)RD_UNIT_CJK && tk->unit_kind == (uint8_t)RD_UNIT_WORD)
-                               || (prev_unit == (uint8_t)RD_UNIT_WORD && tk->unit_kind == (uint8_t)RD_UNIT_CJK);
-                        if (cw) {
-                            next_dx += (int32_t)L->eff_cjk_latin_gap;
-                        }
-                    }
-                }
-                next_dx += (tk->adv_w > 0) ? (int32_t)tk->adv_w : 0;
-            }
-
-            /* Trailing space does not count towards line overflow in non-code mode */
-            bool is_ignorable_space = (!ps->is_code && tk->unit_kind == (uint8_t)RD_UNIT_SPACE);
-            int32_t limit_w = (int32_t)lav;
-            if ((tk->flags & RD_TOK_FLAG_HANGABLE) != 0u
-                && (tk->flags & RD_TOK_FLAG_CAN_BREAK_AFTER) != 0u) {
-                limit_w += hang_px;
-            }
-
-            if (!is_ignorable_space && next_dx > limit_w) {
-                /* Token i overflows current line */
-                if (!have_break && i == cursor) {
-                    /* Single first token exceeds entire line width: take at least 1 token */
-                    fallback_t1 = cursor;
-                    while (fallback_t1 + 1u < B->tok_count
-                           && B->toks[fallback_t1 + 1u].tok_kind == (uint8_t)RD_TOK_FOOTNOTE) {
-                        fallback_t1++;
-                    }
-                }
-                break;
-            }
-
-            if (next_dx <= (int32_t)lav || i == cursor) {
-                fallback_t1 = i;
-            }
-
-            cur_dx    = next_dx;
-            has_prev  = true;
-            prev_unit = (tk->tok_kind == (uint8_t)RD_TOK_TAB) ? (uint8_t)RD_UNIT_TAB : tk->unit_kind;
-
-            if ((tk->flags & RD_TOK_FLAG_CAN_BREAK_AFTER) != 0u) {
-                have_break = true;
-                best_t1    = i;
-            }
-        }
-
-        uint32_t chosen_t1 = have_break ? best_t1 : fallback_t1;
-
-        rd_item_t line_it;
-        build_item_from_tok_range(B, cursor, chosen_t1, seg_end, lx0, ps,
-                                  first_line && is_para_first_seg, &line_it);
-        err = push_seg_line(B, &line_it);
-        if (err != IKB_OK) {
-            return err;
-        }
-
-        prev_span      = last_span;
-        last_span.t0   = cursor;
-        last_span.t1   = chosen_t1;
-        last_span.x0   = lx0;
-        last_span.avail_w = lav;
-        last_span.is_first = (first_line && is_para_first_seg);
-
-        cursor     = chosen_t1 + 1u;
-        first_line = false;
+        rd_line_t *tmp = pending;
+        pending = current;
+        current = tmp;
+        first = false;
     }
+    if (!first) return place_line(&seg, pending, gap, false);
 
-    /* §8.3(3) avoid_lone_last_char with all 3 guards:
-     *   1. >= 2 lines in segment & previous line ended by auto-wrap (not U+2028;
-     *      and current segment is not a soft-break line or code/heading).
-     *   2. After pulling 1 char, previous line's new slack <= avail_w * 35 / 100.
-     *   3. After pulling 1 char, previous line's new trailing char is NOT prohibit-end. */
-    if (L->cfg.avoid_lone_last_char
-        && !ps->is_code
-        && ps->heading_level == 0u
-        && !is_soft_break_end
-        && B->seg_line_count >= 2u
-        && is_lone_last_cjk_slice(B, last_span.t0, last_span.t1)
-        && prev_span.t1 > prev_span.t0) {
-        /* Find nearest legal break boundary b < prev_span.t1 pulling 1 CJK char/cluster */
-        uint32_t cand = prev_span.t1;
-        while (cand > prev_span.t0) {
-            cand--;
-            if ((B->toks[cand].flags & RD_TOK_FLAG_CAN_BREAK_AFTER) == 0u) {
-                continue;
-            }
-            /* Guard 3: new trailing token of previous line must not be NO_END */
-            uint32_t check_end = cand;
-            while (check_end > prev_span.t0 && B->toks[check_end].unit_kind == (uint8_t)RD_UNIT_SPACE) {
-                check_end--;
-            }
-            if ((B->toks[check_end].flags & RD_TOK_FLAG_NO_END) != 0u) {
-                break;
-            }
-
-            /* Guard 2: new slack of previous line <= prev_avail_w * 35 / 100 */
-            int32_t new_prev_w = measure_token_slice(B, prev_span.t0, cand, false, NULL);
-            int32_t new_prev_slack = (int32_t)prev_span.avail_w - new_prev_w;
-            if (new_prev_slack < 0
-                || (int64_t)new_prev_slack * 100 > (int64_t)prev_span.avail_w * 35) {
-                break;
-            }
-
-            /* Fit guard on last line */
-            uint32_t new_last_t0 = cand + 1u;
-            while (new_last_t0 <= last_span.t1 && B->toks[new_last_t0].unit_kind == (uint8_t)RD_UNIT_SPACE) {
-                new_last_t0++;
-            }
-            if (new_last_t0 <= last_span.t1) {
-                int32_t new_last_w = measure_token_slice(B, new_last_t0, last_span.t1, false, NULL);
-                if (new_last_w <= (int32_t)last_span.avail_w + hang_px) {
-                    build_item_from_tok_range(B, prev_span.t0, cand, seg_end,
-                                              prev_span.x0, ps, prev_span.is_first,
-                                              &B->seg_lines[B->seg_line_count - 2u]);
-                    build_item_from_tok_range(B, new_last_t0, last_span.t1, seg_end,
-                                              last_span.x0, ps, false,
-                                              &B->seg_lines[B->seg_line_count - 1u]);
-                    prev_span.t1 = cand;
-                    last_span.t0 = new_last_t0;
-                }
-            }
-            break;
-        }
-    }
-
-    /* Finalize each line via rd_shape_line_ex() and place onto pages */
-    for (uint32_t idx = 0u; idx < B->seg_line_count; idx++) {
-        bool is_first_seg_line = (idx == 0u);
-        bool is_last_seg_line  = (idx + 1u == B->seg_line_count);
-        int16_t indent = (is_first_seg_line && first_line_indent > 0 && first_line_indent < block_avail_w)
-                       ? first_line_indent
-                       : 0;
-        int16_t lx0 = (int16_t)(block_x0 + indent);
-        int16_t lav = (int16_t)(block_avail_w - indent);
-        if (lav < 1) lav = 1;
-
-        /* Only auto-wrapped interior lines get justified (never paragraph end or U+2028 end) */
-        bool allow_justify = !is_last_seg_line;
-        finalize_text_item(B, &B->seg_lines[idx], lx0, lav, ps, allow_justify);
-
-        int32_t vgap = is_first_seg_line ? first_line_gap_before : (int32_t)L->eff_line_gap;
-        err = place_vertical_item(B, B->seg_lines[idx], vgap);
-        if (err != IKB_OK) {
-            return err;
-        }
-    }
-    return IKB_OK;
+    /* Explicit empty segment, e.g. between two U+2028 soft line breaks. */
+    rd_item_t blank = {0};
+    blank.text_offset = seg_start;
+    blank.x = block_x0;
+    blank.h = L->normal_line_height;
+    blank.kind = RD_ITEM_TEXT_LINE;
+    blank.flags = ps->is_code ? RD_ITEM_FLAG_CODE_BLOCK : 0u;
+    blank.quote_depth = ps->quote_depth;
+    blank.heading_level = ps->heading_level;
+    return place_vertical_item(B, blank, first_line_gap_before);
 }
 
 static int32_t compute_block_gap_before(const rd_build_ctx_t *B,
@@ -1204,7 +967,6 @@ static int32_t compute_block_gap_before(const rd_build_ctx_t *B,
 
 /* Lay out a text sub-paragraph [sub_start, sub_end), splitting on U+2028 */
 static ikb_err_t layout_text_subpara(rd_build_ctx_t *B,
-                                     uint32_t para_start,
                                      uint32_t sub_start, uint32_t sub_end,
                                      const rd_para_style_t *ps,
                                      int16_t block_x0, int16_t block_avail_w,
@@ -1249,7 +1011,7 @@ static ikb_err_t layout_text_subpara(rd_build_ctx_t *B,
         bool seg_inc_start = first_hard_seg ? inc_start_fn : true;
         bool seg_inc_end   = found_2028 ? true : inc_end_fn;
 
-        ikb_err_t err = layout_hard_segment(B, para_start, seg_start, seg_end, ps,
+        ikb_err_t err = layout_hard_segment(B, seg_start, seg_end, ps,
                                             block_x0, block_avail_w, indent,
                                             gap_before,
                                             first_hard_seg && is_para_first_sub,
@@ -1272,6 +1034,7 @@ static ikb_err_t layout_one_paragraph(rd_build_ctx_t *B, uint32_t p_start, uint3
     rd_layout_t *L = B->layout;
     const ikc_chapter_view_t *view = L->view;
 
+    B->para = (rd_para_bounds_t){ p_start, p_end };
     rd_para_style_t ps;
     inspect_para_block_spans(view, &L->cfg, p_start, p_end, &ps);
 
@@ -1339,7 +1102,7 @@ static ikb_err_t layout_one_paragraph(rd_build_ctx_t *B, uint32_t p_start, uint3
 
         /* Block image at img.text_offset: emit preceding text sub-paragraph if non-empty */
         if (img.text_offset > sub_start && !range_is_visually_empty(view, &L->cfg, sub_start, img.text_offset)) {
-            ikb_err_t err = layout_text_subpara(B, p_start, sub_start, img.text_offset, &ps,
+            ikb_err_t err = layout_text_subpara(B, sub_start, img.text_offset, &ps,
                                                 block_x0, block_avail_w,
                                                 !had_prior_in_para, had_prior_in_para,
                                                 true, true);
@@ -1387,7 +1150,7 @@ static ikb_err_t layout_one_paragraph(rd_build_ctx_t *B, uint32_t p_start, uint3
     /* Emit remaining text after last block image (or entire paragraph if no block image) */
     if (sub_start < p_end || !had_prior_in_para) {
         if (!had_prior_in_para || !range_is_visually_empty(view, &L->cfg, sub_start, p_end)) {
-            ikb_err_t err = layout_text_subpara(B, p_start, sub_start, p_end, &ps,
+            ikb_err_t err = layout_text_subpara(B, sub_start, p_end, &ps,
                                                 block_x0, block_avail_w,
                                                 !had_prior_in_para, had_prior_in_para,
                                                 !had_prior_in_para, true);
@@ -1490,13 +1253,6 @@ ikb_err_t rd_layout_build(rd_layout_t *out_layout,
             }
             p_start = p_end + 1u;
         }
-    }
-
-    if (B.toks != NULL) {
-        alloc->free(alloc->ctx, B.toks);
-    }
-    if (B.seg_lines != NULL) {
-        alloc->free(alloc->ctx, B.seg_lines);
     }
 
     if (err != IKB_OK) {

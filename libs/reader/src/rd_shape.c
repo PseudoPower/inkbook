@@ -649,7 +649,8 @@ static void shape_run_pass(rd_shape_state_t *st) {
         }
 
         uint32_t next_scalar = 0u;
-        bool has_next_scalar = peek_next_visible_scalar(text, next_pos, st->para_end, &next_scalar);
+        bool has_next_scalar = rd_word_needs_lookahead(cp)
+                            && peek_next_visible_scalar(text, next_pos, st->para_end, &next_scalar);
 
         uint8_t cur_unit = (uint8_t)RD_UNIT_PUNCT;
         if (cp == 0x0020u) {
@@ -684,7 +685,8 @@ static void shape_run_pass(rd_shape_state_t *st) {
 }
 
 ikb_err_t rd_shape_line_ex(const rd_layout_t *layout, const rd_item_t *item,
-                           const rd_font_t *font, const rd_shape_cb_t *cb,
+                           const rd_font_t *font, const rd_para_bounds_t *para,
+                           const rd_shape_cb_t *cb,
                            void *ctx, rd_line_metrics_t *out_metrics) {
     if (layout == NULL || layout->view == NULL || item == NULL || font == NULL || font->resolve == NULL) {
         return IKB_ERR_INVALID_ARG;
@@ -727,8 +729,8 @@ ikb_err_t rd_shape_line_ex(const rd_layout_t *layout, const rd_item_t *item,
     st.max_img_h  = 0;
 
     const uint8_t *text = (const uint8_t *)view->text;
-    st.para_start     = find_para_start(text, item->text_offset);
-    st.para_end       = find_para_end(text, view->text_size, item->text_offset + item->text_len);
+    st.para_start     = para ? para->start : find_para_start(text, item->text_offset);
+    st.para_end       = para ? para->end : find_para_end(text, view->text_size, item->text_offset + item->text_len);
     st.first_span_idx = rd_lower_bound_span(view, st.para_start);
 
     /* Pass 1: measure raw width, vertical metrics, and stretchable gap counts */
@@ -779,7 +781,7 @@ ikb_err_t rd_shape_line(const rd_layout_t *layout, const rd_item_t *item,
                         const rd_font_t *font, const rd_shape_cb_t *cb,
                         void *ctx, int16_t *out_total_w) {
     rd_line_metrics_t m;
-    ikb_err_t err = rd_shape_line_ex(layout, item, font, cb, ctx, &m);
+    ikb_err_t err = rd_shape_line_ex(layout, item, font, NULL, cb, ctx, &m);
     if (err != IKB_OK) {
         return err;
     }

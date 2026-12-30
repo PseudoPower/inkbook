@@ -30,14 +30,15 @@ typedef struct {
 
 /* -------------------------------------------------------------------------
  * Built-in .ikb whole-book source adapter (design.md §8.1)
- * Calls ikb_verify_index() on initialization and caches per-chapter
- * text_raw_size prefix sums (when alloc != NULL) and total size for O(1)
- * book progress queries.
+ * One verified scan computes the total and optionally caches the UID and
+ * prefix arrays. Sessions borrow the immutable cache. Close all sessions
+ * before freeing the source, and keep its book unchanged for its lifetime.
  * ------------------------------------------------------------------------- */
 typedef struct {
     const ikb_reader_t *book;
     ikb_alloc_t         alloc;
     uint64_t           *prefix_bytes; /* length chapter_count + 1 if allocated */
+    uint32_t           *chapter_uids; /* length chapter_count if allocated */
     uint64_t            total_bytes;
     uint32_t            chapter_count;
 } rd_ikb_source_t;

@@ -140,7 +140,6 @@ static ikb_err_t switch_to_chapter(rd_session_t *s, uint32_t target_index) {
             s->last_timings.image_us  = 0u;
             s->last_timings.raster_us = 0u;
             rd_image_cache_clear(&s->image_cache);
-            notify_if_missing(s);
             return IKB_OK;
         }
         if (s->prev_cache.valid && s->prev_cache.chapter_index == target_index) {
@@ -153,7 +152,6 @@ static ikb_err_t switch_to_chapter(rd_session_t *s, uint32_t target_index) {
             s->last_timings.image_us  = 0u;
             s->last_timings.raster_us = 0u;
             rd_image_cache_clear(&s->image_cache);
-            notify_if_missing(s);
             return IKB_OK;
         }
     }
@@ -188,7 +186,6 @@ static ikb_err_t switch_to_chapter(rd_session_t *s, uint32_t target_index) {
     move_chapter_slot(&s->cur, &next_slot);
     rd_image_cache_clear(&s->image_cache);
     record_slot_timings(s, &s->cur);
-    notify_if_missing(s);
     return IKB_OK;
 }
 
@@ -198,6 +195,18 @@ static void update_anchor_from_current_page(rd_session_t *s) {
         s->anchor_offset = 0u;
     } else {
         s->anchor_offset = rd_layout_page_offset(&s->cur.layout, s->cur_page);
+    }
+}
+
+/* A placeholder has no page offsets yet. Keep the requested byte position
+ * until a successful reload can map it to the top of a real page. */
+static void seek_text_offset(rd_session_t *s, uint32_t offset) {
+    if (s->cur.missing) {
+        s->cur_page = 0u;
+        s->anchor_offset = offset;
+    } else {
+        s->cur_page = rd_layout_page_at(&s->cur.layout, offset);
+        update_anchor_from_current_page(s);
     }
 }
 
@@ -241,32 +250,10 @@ ikb_err_t rd_session_open(rd_session_t *s, const rd_session_cfg_t *cfg,
     }
     s->chapter_count = count;
 
-    size_t pref_bytes = 0u;
-    size_t uid_bytes  = 0u;
-    if (!rd_mul_size((size_t)count + 1u, sizeof(uint64_t), &pref_bytes)
-        || !rd_mul_size((size_t)count, sizeof(uint32_t), &uid_bytes)) {
-        return IKB_ERR_LIMIT;
-    }
-
-    s->prefix_bytes = (uint64_t *)s->alloc.alloc(s->alloc.ctx, pref_bytes);
-    s->chapter_uids = (uint32_t *)s->alloc.alloc(s->alloc.ctx, uid_bytes);
-    if (s->prefix_bytes == NULL || s->chapter_uids == NULL) {
+    ikb_err_t err = rd_session_init_index(s);
+    if (err != IKB_OK) {
         rd_session_close(s);
-        return IKB_ERR_NOMEM;
-    }
-
-    uint64_t acc = 0ull;
-    s->prefix_bytes[0] = 0ull;
-    for (uint32_t i = 0u; i < count; i++) {
-        rd_chapter_meta_t meta;
-        ikb_err_t err = s->source.chapter_meta(s->source.ctx, i, &meta);
-        if (err != IKB_OK) {
-            rd_session_close(s);
-            return err;
-        }
-        s->chapter_uids[i] = meta.chapter_uid;
-        acc += (uint64_t)meta.text_raw_size;
-        s->prefix_bytes[i + 1u] = acc;
+        return err;
     }
 
     s->active = true;
@@ -283,19 +270,14 @@ ikb_err_t rd_session_open(rd_session_t *s, const rd_session_cfg_t *cfg,
         }
     }
 
-    ikb_err_t err = switch_to_chapter(s, target_idx);
+    err = switch_to_chapter(s, target_idx);
     if (err != IKB_OK) {
         rd_session_close(s);
         return err;
     }
 
-    if (s->cur.missing) {
-        s->cur_page      = 0u;
-        s->anchor_offset = 0u;
-    } else {
-        s->cur_page = rd_layout_page_at(&s->cur.layout, target_off);
-        update_anchor_from_current_page(s);
-    }
+    seek_text_offset(s, target_off);
+    notify_if_missing(s);
     return IKB_OK;
 }
 
@@ -307,10 +289,10 @@ void rd_session_close(rd_session_t *s) {
     free_chapter_slot(s, &s->cur);
     free_chapter_slot(s, &s->prev_cache);
     free_chapter_slot(s, &s->next_cache);
-    if (s->prefix_bytes != NULL && s->alloc.free != NULL) {
+    if (!s->borrowed_index && s->prefix_bytes != NULL && s->alloc.free != NULL) {
         s->alloc.free(s->alloc.ctx, s->prefix_bytes);
     }
-    if (s->chapter_uids != NULL && s->alloc.free != NULL) {
+    if (!s->borrowed_index && s->chapter_uids != NULL && s->alloc.free != NULL) {
         s->alloc.free(s->alloc.ctx, s->chapter_uids);
     }
     memset(s, 0, sizeof(*s));
@@ -340,6 +322,7 @@ ikb_err_t rd_session_next_page(rd_session_t *s) {
     }
     s->cur_page = 0u;
     update_anchor_from_current_page(s);
+    notify_if_missing(s);
     return IKB_OK;
 }
 
@@ -371,6 +354,7 @@ ikb_err_t rd_session_prev_page(rd_session_t *s) {
         s->cur_page = s->cur.layout.page_count - 1u;
     }
     update_anchor_from_current_page(s);
+    notify_if_missing(s);
     return IKB_OK;
 }
 
@@ -391,13 +375,8 @@ ikb_err_t rd_session_goto_chapter(rd_session_t *s, uint32_t chapter_index, uint3
         s->last_timings.read_us   = 0u;
         s->last_timings.layout_us = 0u;
     }
-    if (s->cur.missing) {
-        s->cur_page      = 0u;
-        s->anchor_offset = 0u;
-    } else {
-        s->cur_page = rd_layout_page_at(&s->cur.layout, text_offset);
-        update_anchor_from_current_page(s);
-    }
+    seek_text_offset(s, text_offset);
+    if (!same_ch) notify_if_missing(s);
     return IKB_OK;
 }
 
@@ -415,7 +394,7 @@ ikb_err_t rd_session_goto_page(rd_session_t *s, uint32_t page_index) {
     s->last_timings.layout_us = 0u;
     s->last_timings.image_us  = 0u;
     s->last_timings.raster_us = 0u;
-    update_anchor_from_current_page(s);
+    if (!s->cur.missing) update_anchor_from_current_page(s);
     return IKB_OK;
 }
 
@@ -436,16 +415,21 @@ ikb_err_t rd_session_reload_chapter(rd_session_t *s) {
         return IKB_ERR_INVALID_ARG;
     }
     uint32_t idx = s->cur.chapter_index;
-    uint32_t saved_anchor = s->anchor_offset;
-    free_chapter_slot(s, &s->cur);
-    rd_image_cache_clear(&s->image_cache);
-
-    ikb_err_t err = load_chapter_into_slot(s, idx, &s->cur);
-    if (err != IKB_OK) {
-        return err;
+    bool was_missing = s->cur.missing;
+    /* Open, validate and lay out a replacement before touching the visible
+     * chapter, its cache, or the pending resume position. */
+    rd_chapter_slot_t replacement = {0};
+    ikb_err_t err = load_chapter_into_slot(s, idx, &replacement);
+    if (err != IKB_OK) return err;
+    if (replacement.missing && !was_missing) {
+        return IKB_ERR_NOT_FOUND;
     }
+
+    free_chapter_slot(s, &s->cur);
+    move_chapter_slot(&s->cur, &replacement);
+    rd_image_cache_clear(&s->image_cache);
     /* Refresh prefix_bytes if chapter was previously missing with 0 expected size */
-    if (!s->cur.missing) {
+    if (!s->borrowed_index && !s->cur.missing) {
         uint64_t old_ch_sz = s->prefix_bytes[idx + 1u] - s->prefix_bytes[idx];
         if (old_ch_sz != (uint64_t)s->cur.view.text_size) {
             int64_t diff = (int64_t)s->cur.view.text_size - (int64_t)old_ch_sz;
@@ -455,12 +439,13 @@ ikb_err_t rd_session_reload_chapter(rd_session_t *s) {
         }
     }
     record_slot_timings(s, &s->cur);
-    notify_if_missing(s);
-    if (s->cur.missing) {
-        s->cur_page = 0u;
+    if (was_missing) {
+        seek_text_offset(s, s->anchor_offset);
     } else {
-        s->cur_page = rd_layout_page_at(&s->cur.layout, saved_anchor);
+        /* Preserve the original zoom anchor when refreshing a readable page. */
+        s->cur_page = rd_layout_page_at(&s->cur.layout, s->anchor_offset);
     }
+    notify_if_missing(s);
     return IKB_OK;
 }
 
@@ -567,7 +552,7 @@ ikb_err_t rd_session_get_position(const rd_session_t *s, rd_position_t *out_pos)
     }
     out_pos->chapter_uid = s->cur.chapter_uid;
     out_pos->text_offset = s->cur.missing
-                         ? 0u
+                         ? s->anchor_offset
                          : rd_layout_page_offset(&s->cur.layout, s->cur_page);
     return IKB_OK;
 }

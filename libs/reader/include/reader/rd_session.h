@@ -61,6 +61,7 @@ typedef struct {
     uint32_t           chapter_count;
     uint64_t          *prefix_bytes; /* length chapter_count + 1 */
     uint32_t          *chapter_uids; /* length chapter_count */
+    bool               borrowed_index; /* immutable arrays owned by the .ikb source */
 
     rd_chapter_slot_t  cur;
     rd_chapter_slot_t  prev_cache;
@@ -85,6 +86,8 @@ ikb_err_t rd_session_prev_page(rd_session_t *s);
 ikb_err_t rd_session_goto_chapter(rd_session_t *s, uint32_t chapter_index, uint32_t text_offset);
 ikb_err_t rd_session_goto_page(rd_session_t *s, uint32_t page_index);
 ikb_err_t rd_session_goto_position(rd_session_t *s, const rd_position_t *pos);
+/* A failed reload leaves the current chapter intact. The source must allow
+ * a second open of the same chapter until the old reader can be closed. */
 ikb_err_t rd_session_reload_chapter(rd_session_t *s);
 
 /* Relayout operations (read anchor_offset, NEVER overwrite anchor_offset!) */
@@ -94,6 +97,7 @@ ikb_err_t rd_session_set_image_mode(rd_session_t *s, uint8_t image_mode);
 ikb_err_t rd_session_set_layout_cfg(rd_session_t *s, const rd_layout_cfg_t *cfg);
 
 /* State, footnotes, and rendering */
+/* During a cache miss this returns the pending resume position. */
 ikb_err_t rd_session_get_position(const rd_session_t *s, rd_position_t *out_pos);
 ikb_err_t rd_session_get_page_info(const rd_session_t *s, rd_page_info_t *out_info);
 uint16_t  rd_session_get_page_footnotes(const rd_session_t *s,

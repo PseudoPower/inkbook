@@ -1112,8 +1112,35 @@ static bool split_and_emit_logical_chapter(logical_ch_t *lch, uint32_t max_chapt
             break;
         }
 
+        /* A single paragraph may exceed the device's entire chapter budget.
+         * Emit complete UTF-8 scalars without inserting a separator. Leave
+         * the final remainder for the normal paragraph packer below. */
+        txt_para_t *first = &lch->paras[start];
+        while (max_chapter_bytes > 0u && first->len > max_chapter_bytes) {
+            if (first->emit_toc) {
+                fprintf(stderr, "error: --max-chapter-bytes too small for an intact heading\n");
+                return false;
+            }
+            txt_para_t part = *first;
+            part.len = max_chapter_bytes;
+            while (part.len > 0u && ((uint8_t)part.text[part.len] & 0xC0u) == 0x80u) {
+                part.len--;
+            }
+            if (part.len == 0u) {
+                fprintf(stderr, "error: --max-chapter-bytes too small for a UTF-8 character\n");
+                return false;
+            }
+            if (!emit_physical_chapter_slice(&part, 1u, *inout_ch_count, raw_text,
+                                              inout_chs, inout_ch_count, inout_ch_cap,
+                                              inout_tocs, inout_toc_count, inout_toc_cap)) {
+                return false;
+            }
+            first->text += part.len;
+            first->len -= part.len;
+        }
+
         size_t end = start + 1u;
-        uint64_t acc_bytes = (uint64_t)lch->paras[start].len;
+        uint64_t acc_bytes = (uint64_t)first->len;
 
         while (end < lch->count) {
             uint64_t next_bytes = acc_bytes + 1ull + (uint64_t)lch->paras[end].len;
@@ -1222,7 +1249,7 @@ static void print_usage(const char *prog) {
         "  --author <AUTHOR>           Book author (repeatable)\n"
         "  --lang <LANG>               BCP-47 language tag (e.g. zh-CN, en)\n"
         "  --book-id <ID>              Stable book identifier\n"
-        "  --max-chapter-bytes <BYTES> Split oversize chapters on paragraph boundaries (default %u, 0=disable)\n"
+        "  --max-chapter-bytes <BYTES> Split by paragraph, then UTF-8 character if necessary (default %u, 0=disable)\n"
         "  --encoding <ENC>            Input encoding: auto|utf8|gb18030|gbk|utf16le|utf16be (default auto)\n"
         "  --raw-text                  Store chapter text uncompressed (IKB_CODEC_RAW)\n"
         "  --keep-blank-lines          Preserve blank lines inside chapters instead of collapsing\n"

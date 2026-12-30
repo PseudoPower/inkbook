@@ -904,6 +904,10 @@ ikb_err_t ikb_decode_cover(const ikb_reader_t *r, const ikb_alloc_t *scratch_all
  * Level 2: Chapter Index verification & lookup (design.md §5.6, §7.3)
  * ------------------------------------------------------------------------- */
 ikb_err_t ikb_verify_index(const ikb_reader_t *r) {
+    return ikb_scan_index(r, NULL, NULL);
+}
+
+ikb_err_t ikb_scan_index(const ikb_reader_t *r, ikb_index_cb visit, void *ctx) {
     if (r == NULL || r->io.read_at == NULL) {
         return IKB_ERR_INVALID_ARG;
     }
@@ -947,6 +951,9 @@ ikb_err_t ikb_verify_index(const ikb_reader_t *r) {
                 }
                 prev_end = e.offset + (uint64_t)e.size;
                 have_prev_embedded = true;
+            }
+            if (visit != NULL) {
+                visit(idx + k, &e, ctx);
             }
         }
         idx += batch;

@@ -630,6 +630,49 @@ static void test_txt2ikb_plain_notoc_and_splitting(void) {
     rmdir(tmp_dir);
 }
 
+static void test_txt2ikb_single_long_paragraph(void) {
+    char tmp_dir[256], txt_path[512], ikb_path[512];
+    CHECK(make_temp_test_dir("longpara", tmp_dir, sizeof(tmp_dir)));
+    (void)snprintf(txt_path, sizeof(txt_path), "%s/input.txt", tmp_dir);
+    (void)snprintf(ikb_path, sizeof(ikb_path), "%s/output.ikb", tmp_dir);
+    const char *text = "山水𠮷abc江河𠮷中文";
+    CHECK(write_disk_file(txt_path, text, strlen(text)));
+    char *args[] = { (char *)IKB_TXT2IKB_BIN, txt_path, (char *)"-o", ikb_path,
+                     (char *)"--max-chapter-bytes", (char *)"8", NULL };
+    const ikb_alloc_t *alloc = ikb_stdio_alloc_ptr();
+    for (unsigned pass = 0u; pass < 2u; pass++) {
+        if (pass == 1u) args[5] = (char *)"0";
+        CHECK(run_cmd_argv(args, "") == 0);
+        CHECK(run_inspect_verify(ikb_path));
+        ikb_stdio_file_t st;
+        ikb_io_t io;
+        ikb_reader_t book;
+        CHECK(ikb_stdio_open_read(&st, ikb_path, &io) == IKB_OK);
+        CHECK(ikb_open(&book, &io, NULL) == IKB_OK);
+        CHECK(pass == 0u ? book.hdr.chapter_count > 1u : book.hdr.chapter_count == 1u);
+        size_t pos = 0u;
+        for (uint32_t i = 0u; i < book.hdr.chapter_count; i++) {
+            ikc_reader_t ch;
+            ikc_chapter_view_t view;
+            void *owner = NULL;
+            CHECK(ikb_open_chapter(&book, i, &ch) == IKB_OK);
+            CHECK(ikc_load_meta_and_text(&ch, alloc, alloc, &owner, &view) == IKB_OK);
+            CHECK(view.text_size > 0u && (pass == 1u || view.text_size <= 8u));
+            CHECK(view.text_size <= strlen(text) - pos);
+            CHECK(memcmp(view.text, text + pos, view.text_size) == 0);
+            pos += view.text_size;
+            alloc->free(alloc->ctx, owner);
+        }
+        CHECK(pos == strlen(text));
+        ikb_stdio_close(&st);
+    }
+    args[5] = (char *)"2"; /* cannot fit even the first UTF-8 scalar */
+    CHECK(run_cmd_argv(args, "") == 1);
+    remove(txt_path);
+    remove(ikb_path);
+    rmdir(tmp_dir);
+}
+
 /* -------------------------------------------------------------------------
  * Programmatic EPUB 3 & EPUB 2 Archive Builders (miniz + PNG + JPEG)
  * ------------------------------------------------------------------------- */
@@ -1412,6 +1455,7 @@ int main(void) {
     printf("Running InkBook Phase 3 pure-C converter tests...\n");
     RUN_TEST(test_txt2ikb_multivol_and_determinism);
     RUN_TEST(test_txt2ikb_plain_notoc_and_splitting);
+    RUN_TEST(test_txt2ikb_single_long_paragraph);
     RUN_TEST(test_epub2ikb_full_epub3_and_modes);
     RUN_TEST(test_epub2ikb_epub2_ncx_missing_img_and_split);
 

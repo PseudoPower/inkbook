@@ -1458,6 +1458,290 @@ static void test_optional_misans_ttf(void) {
     rd_ttf_font_close(&ttf);
 }
 
+static void test_line_cursor_boundaries(void) {
+    rd_builtin_font_t bf;
+    rd_font_t font;
+    rd_builtin_font_init(&bf, &font);
+    rd_layout_cfg_t cfg;
+    rd_layout_cfg_default(&cfg);
+    cfg.margin_left = cfg.margin_right = 10u;
+    cfg.base_size_px = 20u;
+    cfg.indent_em = 0u;
+    cfg.viewport_w = 140u;
+
+    /* The hyphen would overflow 120px and the closing quote must not
+     * start the next line. Fall back to the first space. */
+    const char text[] = "abc defghijk\xC2\xAD  ”";
+    ikc_chapter_view_t view = { .text = text, .text_size = sizeof(text) - 1u };
+    rd_layout_t layout;
+    CHECK(rd_layout_build(&layout, &view, &font, &cfg, ikb_stdio_alloc_ptr()) == IKB_OK);
+    CHECK(layout.item_count == 2u && layout.items[0].text_len == 3u);
+    CHECK(layout.items[1].text_offset == 4u);
+    rd_layout_free(&layout);
+
+    /* The tab alone exceeds the column. Preserve the trailing U+200B
+     * in the code line's byte range even on this forced break. */
+    cfg.viewport_w = 50u;
+    const char code[] = "\t\xE2\x80\x8B";
+    const ikb_span_t span = { 0u, sizeof(code) - 1u, IKB_SPAN_CODE_BLOCK, 0u, 0u };
+    ikc_build_meta_t meta = { .text = code, .text_size = sizeof(code) - 1u,
+                              .spans = &span, .span_count = 1u };
+    test_ikc_fixture_t fx;
+    CHECK(build_ikc_fixture(&fx, &meta, NULL));
+    CHECK(rd_layout_build(&layout, &fx.view, &font, &cfg, ikb_stdio_alloc_ptr()) == IKB_OK);
+    CHECK(layout.item_count == 1u && layout.items[0].text_len == meta.text_size);
+    rd_layout_free(&layout);
+    free_ikc_fixture(&fx);
+}
+
+/* Allocation high-water mark counts live payloads, including both buffers
+ * during growth. The chapter text and font are owned by the caller. */
+typedef struct {
+    size_t live, peak, limit;
+} heap_meter_t;
+
+static void *meter_alloc(void *ctx, size_t n) {
+    heap_meter_t *m = (heap_meter_t *)ctx;
+    if (n > m->limit - m->live) return NULL;
+    max_align_t *p = (max_align_t *)malloc(sizeof(*p) + n);
+    if (p == NULL) return NULL;
+    memcpy(p, &n, sizeof(n));
+    m->live += n;
+    if (m->live > m->peak) m->peak = m->live;
+    return p + 1;
+}
+
+static void meter_free(void *ctx, void *ptr) {
+    if (ptr == NULL) return;
+    max_align_t *p = (max_align_t *)ptr - 1;
+    size_t n;
+    memcpy(&n, p, sizeof(n));
+    ((heap_meter_t *)ctx)->live -= n;
+    free(p);
+}
+
+static void test_long_paragraph_layout_budget(void) {
+    rd_builtin_font_t bf;
+    rd_font_t font;
+    rd_builtin_font_init(&bf, &font);
+    rd_layout_cfg_t cfg;
+    rd_layout_cfg_default(&cfg);
+
+    const uint32_t n = (512u * 1024u / 3u) * 3u;
+    char *text = (char *)malloc(n);
+    CHECK(text != NULL);
+    for (uint32_t i = 0; i < n; i += 3u) memcpy(text + i, "山", 3u);
+    ikc_chapter_view_t view = { .text = text };
+    const uint32_t sizes[] = { 30720u, n };
+    const uint32_t pages[] = { 22u, 362u };
+    const uint32_t lines[] = { 488u, 8323u };
+    for (size_t i = 0; i < 2u; i++) {
+        heap_meter_t meter = { .limit = (i == 0u ? 24u : 600u) * 1024u };
+        ikb_alloc_t alloc = { meter_alloc, meter_free, &meter };
+        view.text_size = sizes[i];
+        rd_layout_t layout;
+        CHECK(rd_layout_build(&layout, &view, &font, &cfg, &alloc) == IKB_OK);
+        CHECK(layout.item_count == lines[i] && layout.page_count == pages[i]);
+        uint32_t end = 0u;
+        for (uint32_t j = 0; j < layout.item_count; j++) {
+            const rd_item_t *line = &layout.items[j];
+            CHECK(line->text_offset == end && line->text_len > 0u);
+            CHECK(line->text_len % 3u == 0u && line->text_len <= 21u * 3u);
+            end += line->text_len;
+        }
+        CHECK(end == sizes[i]);
+        printf("    long paragraph: %u bytes, peak %zu, retained %zu\n",
+               sizes[i], meter.peak, meter.live);
+        rd_layout_free(&layout);
+        CHECK(meter.live == 0u);
+    }
+    free(text);
+}
+
+typedef struct {
+    ikc_reader_t reader;
+    ikb_err_t status;
+    unsigned opened, closed;
+} download_t;
+
+static uint32_t download_count(void *ctx) {
+    (void)ctx;
+    return 1u;
+}
+
+static ikb_err_t download_meta(void *ctx, uint32_t idx, rd_chapter_meta_t *out) {
+    (void)idx;
+    download_t *d = (download_t *)ctx;
+    *out = (rd_chapter_meta_t){ .chapter_uid = d->reader.hdr.chapter_uid, .missing = true };
+    return IKB_OK;
+}
+
+static ikb_err_t download_open(void *ctx, uint32_t idx, ikc_reader_t *out) {
+    (void)idx;
+    download_t *d = (download_t *)ctx;
+    if (d->status != IKB_OK) return d->status;
+    d->opened++;
+    *out = d->reader;
+    return IKB_OK;
+}
+
+static void download_close(void *ctx, uint32_t idx, ikc_reader_t *ch) {
+    (void)idx;
+    (void)ch;
+    ((download_t *)ctx)->closed++;
+}
+
+static void test_resume_and_reload_rollback(void) {
+    char text[30720];
+    for (size_t i = 0; i < sizeof(text); i += 3u) memcpy(text + i, "山", 3u);
+    ikc_build_meta_t meta = { .chapter_uid = 45u, .text = text, .text_size = sizeof(text) };
+    test_ikc_fixture_t fx;
+    CHECK(build_ikc_fixture(&fx, &meta, NULL));
+    download_t d = { .reader = fx.reader, .status = IKB_ERR_NOT_FOUND };
+    rd_source_t src = { download_count, download_meta, download_open, download_close, &d };
+    rd_builtin_font_t bf;
+    rd_font_t font;
+    rd_builtin_font_init(&bf, &font);
+    heap_meter_t meter = { .limit = SIZE_MAX };
+    ikb_alloc_t alloc = { meter_alloc, meter_free, &meter };
+    rd_session_cfg_t cfg;
+    rd_session_cfg_default(&cfg);
+    cfg.font = &font;
+    cfg.source = &src;
+    cfg.alloc = &alloc;
+
+    rd_session_t s;
+    rd_position_t target = {45u, 15000u}, saved;
+    rd_page_info_t info;
+    CHECK(rd_session_open(&s, &cfg, &target) == IKB_OK);
+    CHECK(rd_session_reload_chapter(&s) == IKB_OK); /* still downloading */
+    CHECK(rd_session_get_position(&s, &saved) == IKB_OK);
+    CHECK(saved.chapter_uid == 45u && saved.text_offset == target.text_offset);
+    d.status = IKB_ERR_IO;
+    CHECK(rd_session_reload_chapter(&s) == IKB_ERR_IO);
+    CHECK(rd_session_get_page_info(&s, &info) == IKB_OK && info.missing_chapter);
+    d.status = IKB_OK;
+    CHECK(rd_session_reload_chapter(&s) == IKB_OK);
+    CHECK(rd_session_get_page_info(&s, &info) == IKB_OK && !info.missing_chapter);
+    CHECK(info.page_index == 10u && info.text_offset == 14484u);
+    CHECK(info.book_total_bytes == sizeof(text));
+    CHECK(rd_session_get_position(&s, &saved) == IKB_OK && saved.text_offset == info.text_offset);
+    const rd_item_t *items = rd_session_current_layout(&s)->items;
+    size_t stable = meter.live;
+    /* Open failure, disappeared cache and failure after opening the new
+     * reader must all leave the original chapter usable and retryable. */
+    const ikb_err_t errors[] = { IKB_ERR_IO, IKB_ERR_NOT_FOUND, IKB_ERR_NOMEM };
+    for (size_t i = 0; i < 3u; i++) {
+        d.status = errors[i] == IKB_ERR_NOMEM ? IKB_OK : errors[i];
+        meter.limit = stable + sizeof(text); /* text fits, layout cannot */
+        CHECK(rd_session_reload_chapter(&s) == errors[i]);
+        CHECK(meter.live == stable && d.opened == d.closed + 1u);
+        CHECK(rd_session_current_layout(&s)->items == items);
+        CHECK(rd_session_get_page_info(&s, &info) == IKB_OK);
+        CHECK(info.chapter_uid == 45u && info.text_offset == saved.text_offset);
+    }
+    meter.limit = SIZE_MAX;
+    CHECK(rd_session_reload_chapter(&s) == IKB_OK);
+    CHECK(rd_session_current_layout(&s)->view == &s.cur.view);
+    CHECK(rd_session_next_page(&s) == IKB_OK);
+    rd_session_close(&s);
+
+    d.status = IKB_ERR_NOT_FOUND;
+    CHECK(rd_session_open(&s, &cfg, NULL) == IKB_OK);
+    CHECK(rd_session_goto_position(&s, &target) == IKB_OK);
+    CHECK(rd_session_set_font_size(&s, 32u) == IKB_OK);
+    d.status = IKB_OK;
+    CHECK(rd_session_reload_chapter(&s) == IKB_OK);
+    CHECK(rd_session_get_page_info(&s, &info) == IKB_OK);
+    CHECK(info.text_offset <= target.text_offset && target.text_offset < info.text_end_offset);
+    rd_session_close(&s);
+    CHECK(meter.live == 0u && d.opened == d.closed);
+    free_ikc_fixture(&fx);
+}
+
+typedef struct {
+    ikb_io_t io;
+    uint64_t start, end;
+    uint32_t reads;
+} index_meter_t;
+
+static ikb_err_t count_index_reads(void *ctx, uint64_t off, void *buf, size_t n) {
+    index_meter_t *m = (index_meter_t *)ctx;
+    if (off >= m->start && off < m->end) m->reads++;
+    return m->io.read_at(m->io.ctx, off, buf, n);
+}
+
+static ikb_err_t index_meter_size(void *ctx, uint64_t *out) {
+    index_meter_t *m = (index_meter_t *)ctx;
+    return m->io.get_size(m->io.ctx, out);
+}
+
+static void test_single_index_scan(void) {
+    enum { COUNT = 1000 };
+    ikc_build_meta_t meta = { .chapter_uid = 17u, .text = "abc", .text_size = 3u };
+    test_ikc_fixture_t fx;
+    CHECK(build_ikc_fixture(&fx, &meta, NULL));
+    ikb_grow_io_t data;
+    ikb_io_t io;
+    ikb_grow_io_init(&data, false, &io);
+    ikb_merger_t merger;
+    CHECK(ikb_merge_begin(&merger, &io, NULL, NULL, NULL, 0u, COUNT, ikb_stdio_alloc_ptr()) == IKB_OK);
+    CHECK(ikb_merge_add_ikc(&merger, &fx.ro_io, false) == IKB_OK);
+    for (uint32_t i = 1; i < COUNT; i++) {
+        CHECK(ikb_merge_add_missing(&merger, 17u + i, 5u) == IKB_OK);
+    }
+    CHECK(ikb_merge_finish(&merger) == IKB_OK);
+    ikb_reader_t book;
+    CHECK(ikb_open(&book, &io, NULL) == IKB_OK);
+    index_meter_t reads = { io, book.hdr.index_offset, book.hdr.index_offset + book.hdr.index_size, 0u };
+    book.io = (ikb_io_t){ .ctx = &reads, .read_at = count_index_reads, .get_size = index_meter_size };
+    rd_builtin_font_t bf;
+    rd_font_t font;
+    rd_builtin_font_init(&bf, &font);
+    heap_meter_t heap = { .limit = SIZE_MAX };
+    ikb_alloc_t alloc = { meter_alloc, meter_free, &heap };
+    rd_source_t src;
+    rd_ikb_source_t st;
+    rd_session_cfg_t cfg;
+    rd_session_cfg_default(&cfg);
+    cfg.font = &font;
+    cfg.alloc = &alloc;
+    cfg.source = &src;
+    for (unsigned cached = 0u; cached <= 1u; cached++) {
+        reads.reads = 0u;
+        CHECK(rd_source_from_ikb(&st, &book, cached ? &alloc : NULL, &src) == IKB_OK);
+        CHECK(reads.reads > 0u && reads.reads <= COUNT / 8u && st.total_bytes == 4998u);
+        size_t source_bytes = heap.live;
+        rd_session_t a, b;
+        CHECK(rd_session_open(&a, &cfg, NULL) == IKB_OK);
+        CHECK(reads.reads <= (cached ? 126u : 251u));
+        CHECK((a.prefix_bytes == st.prefix_bytes) == (cached != 0u));
+        CHECK((a.chapter_uids == st.chapter_uids) == (cached != 0u));
+        rd_position_t last = { 1016u, 0u };
+        CHECK(rd_session_open(&b, &cfg, &last) == IKB_OK);
+        CHECK(reads.reads <= (cached ? 127u : 377u));
+        rd_session_close(&a);
+        rd_page_info_t info;
+        CHECK(rd_session_get_page_info(&b, &info) == IKB_OK);
+        CHECK(info.chapter_index == 999u && info.missing_chapter && info.chapter_uid == 1016u);
+        CHECK(info.book_done_bytes == 4993u && info.book_total_bytes == 4998u);
+        CHECK(rd_session_prev_page(&b) == IKB_OK);
+        rd_session_close(&b);
+        CHECK(heap.live == source_bytes);
+        rd_source_ikb_free(&st);
+        CHECK(heap.live == 0u);
+    }
+    heap.limit = (COUNT + 1u) * sizeof(uint64_t); /* only the first allocation fits */
+    CHECK(rd_source_from_ikb(&st, &book, &alloc, &src) == IKB_ERR_NOMEM);
+    CHECK(heap.live == 0u && src.ctx == NULL);
+    heap.limit = SIZE_MAX;
+    book.hdr.index_crc32 ^= 1u;
+    CHECK(rd_source_from_ikb(&st, &book, &alloc, &src) == IKB_ERR_CRC);
+    CHECK(heap.live == 0u && src.ctx == NULL);
+    ikb_grow_io_free(&data);
+    free_ikc_fixture(&fx);
+}
+
 int main(void) {
     printf("Running test_reader...\n");
     RUN_TEST(test_kinsoku_quotes_dashes_and_hang);
@@ -1467,6 +1751,10 @@ int main(void) {
     RUN_TEST(test_images_inline_fullpage_fault_and_antimoire);
     RUN_TEST(test_text_verbatim_rules);
     RUN_TEST(test_session_navigation_missing_and_10step_zoom);
+    RUN_TEST(test_line_cursor_boundaries);
+    RUN_TEST(test_long_paragraph_layout_budget);
+    RUN_TEST(test_resume_and_reload_rollback);
+    RUN_TEST(test_single_index_scan);
     RUN_TEST(test_golden_pgm_and_cli);
     RUN_TEST(test_optional_misans_ttf);
 

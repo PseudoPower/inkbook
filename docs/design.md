@@ -411,7 +411,7 @@ Offset (relative to IKC1 start = 0)
 
 - **格式规范**：不设硬上限（`u32` 容纳）。
 - **读端 `libikb`**：由调用方通过 `ikb_limits_t` 配置（桌面默认 `16 MiB` 或不限；ESP32 固件按 PSRAM 预算传入 `512 KiB` 或 `1 MiB`），同时限制 `span_count` 等表项数量，防范畸形文件 OOM。
-- **写端转换器（`txt2ikb`/`epub2ikb`）**：提供 `--max-chapter-bytes`，**默认 `512 KiB`**（约 17 万汉字，绝大多数正常章节不会触发，仅在段落边界自动拆分无目录大 TXT 或畸形合集章），传 `0` 关闭自动拆章。
+- **写端转换器（`txt2ikb`/`epub2ikb`）**：提供 `--max-chapter-bytes`，**默认 `512 KiB`**（约 17 万汉字），传 `0` 关闭自动拆章。两者都优先在段落边界拆分。TXT 单个正文段落超限时按 UTF-8 标量边界拆分，若上限小于一个字符或完整标题则报错。EPUB 保留完整富文本段落，单段可能超过该值。
 
 ### 4.5 正文文本模型（`Text`）
 
@@ -771,6 +771,9 @@ ikb_err_t ikb_decode_cover(const ikb_reader_t *r, const ikb_alloc_t *scratch_all
 /* 单遍流式校验整个 Chapter Index（Level 2）：index_crc32、缺章约束与非缺章偏移递增；
  * O(n)、零堆、栈 < 512 B（256 B 读块）。不校验 UID 唯一性（写端义务）。 */
 ikb_err_t ikb_verify_index(const ikb_reader_t *r);
+/* 同一遍校验中逐项回调。entry 只在回调期间有效，整个扫描成功后才能使用收集的结果。 */
+typedef void (*ikb_index_cb)(uint32_t index, const ikb_chapter_entry_t *entry, void *ctx);
+ikb_err_t ikb_scan_index(const ikb_reader_t *r, ikb_index_cb visit, void *ctx);
 /* 可选：UID 唯一性校验，使用 scratch_alloc 分配 4 * chapter_count 字节排序后检查，O(n log n)。
  * 桌面工具（ikb-inspect --verify）调用；MCU 开书路径不需要调用。 */
 ikb_err_t ikb_verify_index_uids(const ikb_reader_t *r, const ikb_alloc_t *scratch_alloc);
@@ -826,7 +829,7 @@ typedef struct {
 } rd_source_t;
 ```
 
-- 内置 `rd_source_from_ikb(&ikb_reader)`：直接读取整本 `.ikb`（初始化时调用 `ikb_verify_index`，单遍 O(n) 流式，同时累计全书 `text_raw_size`；不做 UID 唯一性校验）。
+- 内置 `rd_source_from_ikb()` 初始化时通过 `ikb_scan_index()` 一次完成索引校验和全书字节数统计。传入分配器时，源同时缓存章节 UID 和正文长度前缀和（N 章共 `12N + 8` 字节）。多个会话共享只读缓存，须在关闭所有会话后释放内容源。未传分配器时，每个会话自行批量读取索引并持有数组。
 - 内置 `rd_source_from_ikc(&ikc_reader)`：读取单个 `.ikc` 章节文件（便于单测和 CLI 调试）。
 
 ### 8.2 字体抽象（`rd_font.h`）
@@ -1012,7 +1015,8 @@ typedef struct {
 - **阅读位置**：`rd_position_t { uint32_t chapter_uid; uint32_t text_offset; }`，与字号、字体、边距无关，供宿主持久化；**禁止**以页码作为持久化位置。
 - **锚点规则**：会话单独保存 `anchor`，取值为最近一次**翻页或跳转**后页首的 `text_offset`。重排（调字号、换字体、改边距、切换插图模式）只读取 `anchor`、不更新它。因此连续调整字号 N 次再恢复原字号，页首偏移与最初完全一致。
 - **跨章翻页**：向后翻过章末时打开下一章并显示第 1 页；向前翻过章首时需要对上一章完整执行一次 `rd_layout_build()` 后显示最后一页。会话可以按配置保留相邻章节的排版结果（`keep_adjacent_layouts`），用内存换翻页延迟。
-- **缺章**：`open_chapter` 返回 `IKB_ERR_NOT_FOUND` 时显示“本章未缓存”占位页，并通过回调通知宿主（宿主可以借此触发拉取）。
+- **缺章**：`open_chapter` 返回 `IKB_ERR_NOT_FOUND` 时显示“本章未缓存”占位页，并通过回调通知宿主（宿主可以借此触发拉取）。打开或跳转时传入的目标字节偏移保留到补章成功，等待期间 `rd_session_get_position()` 返回该目标，`rd_session_get_page_info()` 描述占位页。
+- **重载**时 `rd_session_reload_chapter()` 先在临时槽完成打开、校验与排版，成功后才替换当前章节并清空图片缓存。重载已可读章节时，宿主需允许同章同时打开两个句柄，并为新旧正文和排版结果短暂共存预留空间。读取或排版失败可直接重试，原章节在此期间仍可阅读。
 - **全书进度**：`(之前各章 text_raw_size 之和 + 本章 text_offset) / 全书 text_raw_size 之和`；缺章使用索引中的预期值，没有预期值时按 0 计。
 - **图片缓存**：单章已解码图片 LRU（默认 2–4 张），切章时清空。
 - **刷新提示**：`rd_page_info_t` 提供 `has_images` 与 `refresh_hint`（`RD_REFRESH_FAST` 用于纯文字页、`RD_REFRESH_GC16` 用于含图页或每隔 N 页的全刷），具体波形由宿主驱动决定。
@@ -1073,9 +1077,12 @@ ikb-reader book.ikb --font MiSans.ttf --size 28 --width 684 --height 1216 --scal
 | `ikc_load_meta_and_text`（30 KiB 章节） | < 384 B | RAW：~30 KiB；LZ4：峰值 ~48 KiB（owner ~30 + scratch ~18），稳态 ~30 KiB | 零图片 I/O；scratch 在解压后立即释放（§7.2） |
 | `ikc_decode_image`（`600×400 I4` → `L8`） | < 384 B | ~120 KiB（`I4`）或 ~240 KiB（`L8`） | 仅翻到含图页时单张触发；原生格式无额外解码工作区 |
 | JPEG 直通图（宿主解码器） | 视解码器 | 解码器工作区（如 TJpgDec 约数 KiB）+ Blob + 输出 L8 | 仅在线直通路径；首次显示该页时触发 |
-| `rd_layout_build`（30 KiB 章节） | < 512 B | ~14 KiB | 零文本拷贝，全为偏移/坐标数组 |
+| `rd_layout_build`（30 KiB 中文单段） | < 512 B | 峰值 18.25 KiB，完成后 12.25 KiB | 桌面回归样本，内置字体 28 px，684×1216 |
+| `rd_layout_build`（约 512 KiB 中文单段） | < 512 B | 峰值 578 KiB，完成后 386 KiB | 同上。仅计排版器申请的堆，不含正文、字体、帧缓冲和分配器开销 |
 | `ikb_merge`（`.ikc` → `.ikb`） | < 512 B | 4 KiB 拷贝缓冲 + `N × 32 B` 索引 | 500 章索引仅 16 KiB |
 | `rd_raster_page`（`684×1216`） | < 512 B | ~812 KiB（`L8`）/ ~406 KiB（`I4`）/ ~102 KiB（`I1`） | 推荐 `I4`，复用宿主现有单帧显示缓冲 |
+
+断行只保留相邻两行和可回退的文本游标，临时工作区与段长无关。结果数组随行数和页数增长，扩容时新旧数组短暂共存。表中排版数据由 `test_long_paragraph_layout_budget` 测得，实际预算取决于正文、字形宽度和视口。
 
 > 开章总耗时通常由 SD 卡 I/O 主导（数十 KiB 级读取约 10 ms 量级），解压与 CRC 为次要项。
 

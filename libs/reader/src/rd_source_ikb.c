@@ -47,6 +47,35 @@ static void ikb_src_close_chapter(void *ctx, uint32_t index, ikc_reader_t *ch) {
     }
 }
 
+static ikb_err_t alloc_index(const ikb_alloc_t *alloc, uint32_t count,
+                             uint64_t **prefix, uint32_t **uids) {
+    size_t slots, pref_bytes, uid_bytes;
+    if (!rd_add_size((size_t)count, 1u, &slots)
+        || !rd_mul_size(slots, sizeof(uint64_t), &pref_bytes)
+        || !rd_mul_size((size_t)count, sizeof(uint32_t), &uid_bytes)) {
+        return IKB_ERR_LIMIT;
+    }
+    *prefix = (uint64_t *)alloc->alloc(alloc->ctx, pref_bytes);
+    if (*prefix == NULL) return IKB_ERR_NOMEM;
+    *uids = (uint32_t *)alloc->alloc(alloc->ctx, uid_bytes);
+    if (*uids == NULL) {
+        alloc->free(alloc->ctx, *prefix);
+        *prefix = NULL;
+        return IKB_ERR_NOMEM;
+    }
+    (*prefix)[0] = 0u;
+    return IKB_OK;
+}
+
+static void collect_entry(uint32_t index, const ikb_chapter_entry_t *entry, void *ctx) {
+    rd_ikb_source_t *st = (rd_ikb_source_t *)ctx;
+    st->total_bytes += entry->text_raw_size;
+    if (st->prefix_bytes != NULL) {
+        st->prefix_bytes[index + 1u] = st->total_bytes;
+        st->chapter_uids[index] = entry->chapter_uid;
+    }
+}
+
 ikb_err_t rd_source_from_ikb(rd_ikb_source_t *st, const ikb_reader_t *book,
                              const ikb_alloc_t *alloc, rd_source_t *out_src) {
     if (st == NULL || book == NULL || out_src == NULL) {
@@ -55,50 +84,18 @@ ikb_err_t rd_source_from_ikb(rd_ikb_source_t *st, const ikb_reader_t *book,
     memset(st, 0, sizeof(*st));
     memset(out_src, 0, sizeof(*out_src));
 
-    /* Mandatory Level-2 index verification on open (design.md §8.1) */
-    ikb_err_t err = ikb_verify_index(book);
+    st->chapter_count = book->hdr.chapter_count;
+    if (alloc != NULL && alloc->alloc != NULL && alloc->free != NULL) {
+        st->alloc = *alloc;
+        ikb_err_t err = alloc_index(alloc, st->chapter_count, &st->prefix_bytes, &st->chapter_uids);
+        if (err != IKB_OK) return err;
+    }
+    ikb_err_t err = ikb_scan_index(book, collect_entry, st);
     if (err != IKB_OK) {
+        rd_source_ikb_free(st);
         return err;
     }
-
-    uint32_t count = book->hdr.chapter_count;
-    uint64_t *prefix = NULL;
-    if (alloc != NULL && alloc->alloc != NULL && alloc->free != NULL) {
-        size_t slots = (size_t)count + 1u;
-        size_t bytes = 0u;
-        if (!rd_mul_size(slots, sizeof(uint64_t), &bytes)) {
-            return IKB_ERR_LIMIT;
-        }
-        prefix = (uint64_t *)alloc->alloc(alloc->ctx, bytes);
-        if (prefix == NULL) {
-            return IKB_ERR_NOMEM;
-        }
-        st->alloc = *alloc;
-    }
-
-    uint64_t acc = 0ull;
-    if (prefix != NULL) {
-        prefix[0] = 0ull;
-    }
-    for (uint32_t i = 0u; i < count; i++) {
-        ikb_chapter_entry_t entry;
-        err = ikb_get_chapter_entry(book, i, &entry);
-        if (err != IKB_OK) {
-            if (prefix != NULL) {
-                st->alloc.free(st->alloc.ctx, prefix);
-            }
-            return err;
-        }
-        acc += (uint64_t)entry.text_raw_size;
-        if (prefix != NULL) {
-            prefix[i + 1u] = acc;
-        }
-    }
-
-    st->book          = book;
-    st->prefix_bytes  = prefix;
-    st->total_bytes   = acc;
-    st->chapter_count = count;
+    st->book = book;
 
     out_src->chapter_count = ikb_src_chapter_count;
     out_src->chapter_meta  = ikb_src_chapter_meta;
@@ -114,8 +111,43 @@ void rd_source_ikb_free(rd_ikb_source_t *st) {
     }
     if (st->prefix_bytes != NULL && st->alloc.free != NULL) {
         st->alloc.free(st->alloc.ctx, st->prefix_bytes);
+        st->alloc.free(st->alloc.ctx, st->chapter_uids);
     }
     memset(st, 0, sizeof(*st));
+}
+
+ikb_err_t rd_session_init_index(rd_session_t *s) {
+    /* Recognize only the unmodified built-in adapter. A streaming source can
+     * override callbacks and supply changing sizes, so it needs private sums. */
+    const rd_source_t *src = &s->source;
+    const rd_ikb_source_t *book_src = NULL;
+    if (src->chapter_count == ikb_src_chapter_count && src->chapter_meta == ikb_src_chapter_meta
+        && src->open_chapter == ikb_src_open_chapter && src->close_chapter == ikb_src_close_chapter) {
+        book_src = (const rd_ikb_source_t *)src->ctx;
+        if (book_src->prefix_bytes != NULL) {
+            s->prefix_bytes = book_src->prefix_bytes;
+            s->chapter_uids = book_src->chapter_uids;
+            s->borrowed_index = true;
+            return IKB_OK;
+        }
+    }
+
+    ikb_err_t err = alloc_index(&s->alloc, s->chapter_count, &s->prefix_bytes, &s->chapter_uids);
+    if (err != IKB_OK) return err;
+    if (book_src != NULL) {
+        /* Source created without an allocator: populate session storage in
+         * batches rather than issuing a separate read for every chapter. */
+        rd_ikb_source_t tmp = { .prefix_bytes = s->prefix_bytes, .chapter_uids = s->chapter_uids };
+        return ikb_scan_index(book_src->book, collect_entry, &tmp);
+    }
+    for (uint32_t i = 0u; i < s->chapter_count; i++) {
+        rd_chapter_meta_t meta;
+        err = src->chapter_meta(src->ctx, i, &meta);
+        if (err != IKB_OK) return err;
+        s->chapter_uids[i] = meta.chapter_uid;
+        s->prefix_bytes[i + 1u] = s->prefix_bytes[i] + meta.text_raw_size;
+    }
+    return IKB_OK;
 }
 
 ikb_err_t rd_source_ikb_progress_bytes(const rd_ikb_source_t *st,
