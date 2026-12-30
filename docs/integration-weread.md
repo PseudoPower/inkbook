@@ -1,8 +1,18 @@
-# InkBook × WeRead / 嵌入式固件集成指南
+# InkBook × WeRead / 跨平台墨水屏五仓集成指南
 
-本文档记录 `inkbook`（`.ikb` / `.ikc`、`libikb`、`libreader`）与外部在线阅读协议库 **`libweread`** 及嵌入式墨水屏固件 **`weread-firmware`**（目标硬件：Metalio 470 / ESP32-S31、684×1216 墨水屏 + SD 卡 FatFS）的集成方案、迁移路径与实机验收计划。
+本文档记录五仓解耦架构下，`inkbook`（`.ikb` / `.ikc`、`libikb`）、`ibreader`（排版软光栅引擎、跨平台 `PAL` 与声明式微 UI）、`libweread`（微信读书协议与离线缓存核心）、`weread-app`（跨平台微信读书客户端与 `ibreader` 插件）以及嵌入式硬件宿主固件 **`eink-firmware`**（原 `weread-firmware`；目标硬件覆盖 ESP32-S31 470、ESP32-S3 397，应用层同步支持树莓派 Linux E-Ink 与桌面 SDL2 仿真）的集成方案、迁移路径与实机验收计划。
 
 `inkbook` 主规范 [`docs/design.md`](design.md) 保持协议中立；所有与 WeRead、`.wrz`、云端进度同步及特定硬件相关的约定均集中于本文档。
+
+### 五仓拓扑与职责边界（2026-12-29 拍板冻结）
+
+| 仓库 | 角色定位 | 依赖 |
+|---|---|---|
+| **`PseudoPower/inkbook`** | `.ikb` / `.ikc` 二进制容器标准、`libikb` 编解码与零转码合并器、`epub2ikb` / `txt2ikb` 工具链 | 零外部依赖 |
+| **`PseudoPower/ibreader`** | 零浮点中日英混排与 `L8/I4/I1` 软光栅引擎、跨平台 `PAL (infra)`、声明式墨水屏五视图 UI、开箱即用本地阅读器 | `inkbook` |
+| **`PseudoPower/libweread`** | 微信读书协议、登录续期、v2 缓存、`.wrz/.wrc → .ikc` 展开、`book.ikb` 合并、`WRP/WRQ` 进度同步状态机与 `rd_source_weread` | `inkbook`（可选 `WR_WITH_IKB`，**不依赖 `ibreader`**） |
+| **`PseudoPower/weread-app`** | 单一 `weread_provider` 纯 C11 核心同时产出：① 树莓派/桌面开箱即用独立 `weread-app`；② `ibreader` 动态插件 `libibr_weread.so`；③ ESP-IDF 静态应用组件 | `libweread` + `ibreader` |
+| **`PseudoPower/eink-firmware`** | 纯硬件 BSP（S31 `EPDiy` 4bpp / S3 `SSD1677` 1bpp）、电源休眠卸卡、`ibreader PAL` 板级端口与极简系统 UI | `inkbook` + `ibreader` + `libweread` + `weread-app` |
 
 > **修订说明**：本版依据 [design-r3-review.md](design-r3-review.md) 修订。文中涉及 libweread 的行为已对照 `libweread` 源码（`caa2658`）核对；涉及 `weread-firmware` 的说法尚未核对，统一列在 §8。
 
