@@ -52,6 +52,11 @@ static void put_u32_le(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)((v >> 24) & 0xFFu);
 }
 
+static void put_u64_le(uint8_t *p, uint64_t v) {
+    put_u32_le(p, (uint32_t)(v & 0xFFFFFFFFull));
+    put_u32_le(p + 4, (uint32_t)(v >> 32));
+}
+
 static uint32_t get_u32_le(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
@@ -1366,6 +1371,650 @@ static void test_negative_and_tamper_cases(void) {
     ikb_grow_io_free(&g_book);
 }
 
+/* -------------------------------------------------------------------------
+ * Test 7 & 8: 1,000-entry ikb_scan_index acceptance (integration-weread §6.5)
+ *   - Separate instrumentation of index-region read_at calls (125 x 256 B)
+ *     vs header, metadata, and chapter-open reads
+ *   - Exact file-order visitation (0..999), missing-chapter placeholders
+ *   - Fault injection: CRC mismatch, valid-CRC illegal entries, I/O error
+ *   - Provisional callback staging discarded whenever scan returns != IKB_OK
+ *   - Independent single-entry ikb_find_chapter_by_uid on same 1,000-ch book
+ * ------------------------------------------------------------------------- */
+#define IKB_TEST_1000_CHAPTERS 1000u
+
+typedef struct {
+    ikb_io_t  base;
+    uint64_t  meta_start;
+    uint64_t  meta_end;
+    uint64_t  index_start;
+    uint64_t  index_end;
+    uint64_t  chapters_start;
+
+    uint32_t  total_reads;
+    uint32_t  header_reads;
+    uint32_t  meta_reads;
+    uint32_t  index_reads;
+    uint32_t  chapter_reads;
+    uint32_t  other_reads;
+
+    bool      track_index_seq;
+    bool      index_seq_ok;
+    uint64_t  expected_next_index_off;
+    uint64_t  index_bytes_read;
+    size_t    min_index_read_len;
+    size_t    max_index_read_len;
+
+    uint32_t  fail_on_index_read; /* 1-based index_reads trigger; 0 = disabled */
+    ikb_err_t fail_err;
+} counted_io_t;
+
+static bool test_ranges_overlap_u64(uint64_t a_start, uint64_t a_end, uint64_t b_start, uint64_t b_end) {
+    return a_start < b_end && b_start < a_end;
+}
+
+static ikb_err_t counted_io_read_at(void *ctx_ptr, uint64_t offset, void *buf, size_t n) {
+    counted_io_t *cio = (counted_io_t *)ctx_ptr;
+    uint64_t read_end = (n <= (size_t)(UINT64_MAX - offset)) ? (offset + (uint64_t)n) : UINT64_MAX;
+    cio->total_reads++;
+
+    if (cio->index_end > cio->index_start
+        && test_ranges_overlap_u64(offset, read_end, cio->index_start, cio->index_end)) {
+        cio->index_reads++;
+        if (offset < cio->index_start || read_end > cio->index_end) {
+            cio->other_reads++;
+            cio->index_seq_ok = false;
+        }
+        if (cio->fail_on_index_read > 0u && cio->index_reads == cio->fail_on_index_read) {
+            return cio->fail_err;
+        }
+        if (cio->track_index_seq) {
+            if (offset != cio->expected_next_index_off) {
+                cio->index_seq_ok = false;
+            }
+            cio->expected_next_index_off = read_end;
+            cio->index_bytes_read += (uint64_t)n;
+            if (n > cio->max_index_read_len) {
+                cio->max_index_read_len = n;
+            }
+            if (cio->min_index_read_len == 0u || n < cio->min_index_read_len) {
+                cio->min_index_read_len = n;
+            }
+        }
+    } else if (test_ranges_overlap_u64(offset, read_end, 0ull, (uint64_t)IKB_HEADER_SIZE)) {
+        cio->header_reads++;
+    } else if (cio->meta_end > cio->meta_start
+               && test_ranges_overlap_u64(offset, read_end, cio->meta_start, cio->meta_end)) {
+        cio->meta_reads++;
+    } else if (cio->chapters_start > 0ull && offset >= cio->chapters_start) {
+        cio->chapter_reads++;
+    } else {
+        cio->other_reads++;
+    }
+
+    return cio->base.read_at(cio->base.ctx, offset, buf, n);
+}
+
+static ikb_err_t counted_io_get_size(void *ctx_ptr, uint64_t *out_size) {
+    counted_io_t *cio = (counted_io_t *)ctx_ptr;
+    return cio->base.get_size(cio->base.ctx, out_size);
+}
+
+static void counted_io_init(counted_io_t *cio, const ikb_io_t *base_io, ikb_io_t *out_io) {
+    memset(cio, 0, sizeof(*cio));
+    cio->base         = *base_io;
+    cio->index_seq_ok = true;
+    out_io->read_at   = counted_io_read_at;
+    out_io->write_at  = NULL;
+    out_io->get_size  = counted_io_get_size;
+    out_io->sync      = NULL;
+    out_io->ctx       = cio;
+}
+
+static void counted_io_set_sections(counted_io_t *cio, const ikb_header_t *hdr) {
+    cio->meta_start     = hdr->meta_offset;
+    cio->meta_end       = hdr->meta_offset + (uint64_t)hdr->meta_size;
+    cio->index_start    = hdr->index_offset;
+    cio->index_end      = hdr->index_offset + (uint64_t)hdr->index_size;
+    cio->chapters_start = cio->index_end;
+}
+
+static void counted_io_reset_index_seq(counted_io_t *cio, uint64_t start_off, bool enable_seq) {
+    cio->index_reads             = 0u;
+    cio->index_bytes_read        = 0ull;
+    cio->min_index_read_len      = 0u;
+    cio->max_index_read_len      = 0u;
+    cio->track_index_seq         = enable_seq;
+    cio->index_seq_ok            = true;
+    cio->expected_next_index_off = start_off;
+}
+
+typedef struct {
+    ikb_chapter_entry_t *staged;
+    ikb_chapter_entry_t *published;
+    uint32_t             capacity;
+    uint32_t             staged_count;
+    uint32_t             callbacks_seen;
+    uint32_t             published_count;
+    bool                 order_ok;
+    bool                 published_valid;
+} scan_collector_t;
+
+static void scan_collector_visit(uint32_t entry_idx, const ikb_chapter_entry_t *entry, void *ctx_ptr) {
+    scan_collector_t *st = (scan_collector_t *)ctx_ptr;
+    st->callbacks_seen++;
+    if (entry_idx != st->staged_count || entry_idx >= st->capacity) {
+        st->order_ok = false;
+        return;
+    }
+    st->staged[st->staged_count++] = *entry;
+}
+
+/* Models a real caller that stages callbacks provisionally and ONLY publishes
+ * when ikb_scan_index() completes with IKB_OK; on any error, provisional entries
+ * are discarded and previously published state (if any) remains untouched. */
+static ikb_err_t scan_and_publish(const ikb_reader_t *br, scan_collector_t *st) {
+    st->staged_count   = 0u;
+    st->callbacks_seen = 0u;
+    st->order_ok       = true;
+
+    ikb_err_t err = ikb_scan_index(br, scan_collector_visit, st);
+    if (err != IKB_OK) {
+        memset(st->staged, 0, (size_t)st->capacity * sizeof(ikb_chapter_entry_t));
+        st->staged_count = 0u;
+        return err;
+    }
+
+    memcpy(st->published, st->staged, (size_t)st->staged_count * sizeof(ikb_chapter_entry_t));
+    st->published_count = st->staged_count;
+    st->published_valid = true;
+    return IKB_OK;
+}
+
+static bool chapter_entry_equal(const ikb_chapter_entry_t *a, const ikb_chapter_entry_t *b) {
+    return a->offset == b->offset
+        && a->size == b->size
+        && a->chapter_uid == b->chapter_uid
+        && a->text_raw_size == b->text_raw_size
+        && a->char_count_utf16 == b->char_count_utf16
+        && a->image_count == b->image_count
+        && a->flags == b->flags
+        && a->meta_text_crc32 == b->meta_text_crc32;
+}
+
+static bool build_thousand_chapter_book(ikb_grow_io_t *out_book,
+                                        ikb_chapter_entry_t *out_expected) {
+    const ikb_alloc_t *alloc = ikb_stdio_alloc_ptr();
+
+    uint8_t meta_tlv[256];
+    size_t meta_len = 0u;
+    const char *title = "千章索引顺序扫描验收测试书";
+    const char *bid   = "ikb-index-1000-fixture";
+    if (ikb_meta_append_str(meta_tlv, sizeof(meta_tlv), &meta_len, IKB_META_TITLE, title, strlen(title)) != IKB_OK
+        || ikb_meta_append_str(meta_tlv, sizeof(meta_tlv), &meta_len, IKB_META_BOOK_ID, bid, strlen(bid)) != IKB_OK) {
+        return false;
+    }
+
+    ikb_book_meta_buf_t mbuf = { meta_tlv, (uint32_t)meta_len, 0u };
+    ikb_io_t dst;
+    ikb_grow_io_init(out_book, true /* write-only */, &dst);
+
+    ikb_merger_t m;
+    if (ikb_merge_begin(&m, &dst, &mbuf, NULL, NULL, 0u, IKB_TEST_1000_CHAPTERS, alloc) != IKB_OK) {
+        ikb_grow_io_free(out_book);
+        return false;
+    }
+
+    static const uint8_t k_img_2x2[4] = { 0x10u, 0x40u, 0x90u, 0xE0u };
+    test_blob_emit_ctx_t img_ctx;
+    memset(&img_ctx, 0, sizeof(img_ctx));
+    img_ctx.blobs[0] = k_img_2x2;
+    img_ctx.lens[0]  = sizeof(k_img_2x2);
+
+    uint8_t ch_buf[512];
+    for (uint32_t i = 0u; i < IKB_TEST_1000_CHAPTERS; i++) {
+        /* Distinct, non-monotonic UIDs to verify exact file order rather than UID order */
+        uint32_t uid = ((i & 1u) == 0u) ? (50000u + i) : (20000u - i);
+        bool is_missing = ((i % 4u) == 1u);
+
+        if (is_missing) {
+            uint32_t exp_raw = (i == 1u) ? 0u : (1024u + i * 16u);
+            if (ikb_merge_add_missing(&m, uid, exp_raw) != IKB_OK) {
+                ikb_merge_abort(&m);
+                ikb_grow_io_free(out_book);
+                return false;
+            }
+            memset(&out_expected[i], 0, sizeof(out_expected[i]));
+            out_expected[i].chapter_uid   = uid;
+            out_expected[i].text_raw_size = exp_raw;
+            continue;
+        }
+
+        char ch_text[128];
+        int tlen = 0;
+        bool has_img = (i == 400u);
+        if (has_img) {
+            tlen = snprintf(ch_text, sizeof(ch_text), "Chapter %u uid=%u\n\xEF\xBF\xBC", i, uid);
+        } else {
+            tlen = snprintf(ch_text, sizeof(ch_text), "Chapter %u uid=%u pad_%0*u",
+                            i, uid, (int)((i % 7u) + 1u), i);
+        }
+        if (tlen <= 0 || (size_t)tlen >= sizeof(ch_text)) {
+            ikb_merge_abort(&m);
+            ikb_grow_io_free(out_book);
+            return false;
+        }
+
+        ikc_image_input_t img_in;
+        memset(&img_in, 0, sizeof(img_in));
+        if (has_img) {
+            img_in.text_offset = (uint32_t)tlen - 3u;
+            img_in.orig_w      = 2u;
+            img_in.orig_h      = 2u;
+            img_in.enc_w       = 2u;
+            img_in.enc_h       = 2u;
+            img_in.stride      = 2u;
+            img_in.pixel_fmt   = IKB_PIX_L8;
+            img_in.codec       = IKB_CODEC_RAW;
+            img_in.raw_size    = sizeof(k_img_2x2);
+        }
+
+        ikc_build_meta_t cmeta;
+        memset(&cmeta, 0, sizeof(cmeta));
+        cmeta.chapter_uid   = uid;
+        cmeta.flags         = ((i % 8u) == 0u) ? IKC_FLAG_TEXT_VERBATIM : 0u;
+        cmeta.text_codec    = IKB_CODEC_RAW;
+        cmeta.compute_utf16 = true;
+        cmeta.text          = ch_text;
+        cmeta.text_size     = (uint32_t)tlen;
+        if (has_img) {
+            cmeta.images      = &img_in;
+            cmeta.image_count = 1u;
+        }
+
+        ikb_mem_io_t ch_mem;
+        ikb_io_t ch_io;
+        ikb_mem_io_init_rw(&ch_mem, ch_buf, 0u, sizeof(ch_buf), &ch_io);
+
+        ikc_header_t chdr;
+        if (ikc_write(&ch_io, &cmeta, has_img ? test_emit_image_cb : NULL,
+                      has_img ? &img_ctx : NULL, NULL, &chdr) != IKB_OK) {
+            ikb_merge_abort(&m);
+            ikb_grow_io_free(out_book);
+            return false;
+        }
+
+        uint64_t expected_off = m.write_offset;
+        if (ikb_merge_add_ikc(&m, &ch_io, true) != IKB_OK) {
+            ikb_merge_abort(&m);
+            ikb_grow_io_free(out_book);
+            return false;
+        }
+
+        out_expected[i].offset           = expected_off;
+        out_expected[i].size             = chdr.total_size;
+        out_expected[i].chapter_uid      = chdr.chapter_uid;
+        out_expected[i].text_raw_size    = chdr.text_raw_size;
+        out_expected[i].char_count_utf16 = chdr.char_count_utf16;
+        out_expected[i].image_count      = chdr.image_count;
+        out_expected[i].flags            = chdr.flags;
+        out_expected[i].meta_text_crc32  = chdr.meta_text_crc32;
+    }
+
+    if (ikb_merge_finish(&m) != IKB_OK) {
+        ikb_merge_abort(&m);
+        ikb_grow_io_free(out_book);
+        return false;
+    }
+    return true;
+}
+
+static bool verify_fixture_meta_cb(uint16_t tag, const uint8_t *val, uint16_t slice_len,
+                                   uint16_t total_len, bool truncated, void *ctx_ptr) {
+    (void)val;
+    (void)slice_len;
+    (void)total_len;
+    (void)truncated;
+    uint32_t *seen_mask = (uint32_t *)ctx_ptr;
+    if (tag == IKB_META_TITLE) {
+        *seen_mask |= 1u;
+    } else if (tag == IKB_META_BOOK_ID) {
+        *seen_mask |= 2u;
+    }
+    return true;
+}
+
+static void test_ikb_scan_index_1000_entries_and_uid_lookup(void) {
+    ikb_chapter_entry_t *expected = (ikb_chapter_entry_t *)calloc(IKB_TEST_1000_CHAPTERS, sizeof(*expected));
+    ikb_chapter_entry_t *staged   = (ikb_chapter_entry_t *)calloc(IKB_TEST_1000_CHAPTERS, sizeof(*staged));
+    ikb_chapter_entry_t *published = (ikb_chapter_entry_t *)calloc(IKB_TEST_1000_CHAPTERS, sizeof(*published));
+    CHECK(expected != NULL && staged != NULL && published != NULL);
+
+    ikb_grow_io_t g_book;
+    CHECK(build_thousand_chapter_book(&g_book, expected));
+
+    ikb_mem_io_t mem_io;
+    ikb_io_t base_io, wrapped_io;
+    ikb_mem_io_init_ro(&mem_io, g_book.data, g_book.size, &base_io);
+
+    counted_io_t cio;
+    counted_io_init(&cio, &base_io, &wrapped_io);
+
+    /* 1. Header open read is counted separately from index/meta/chapter reads */
+    ikb_reader_t br;
+    CHECK(ikb_open(&br, &wrapped_io, NULL) == IKB_OK);
+    CHECK(br.hdr.chapter_count == IKB_TEST_1000_CHAPTERS);
+    CHECK(br.hdr.index_size == IKB_TEST_1000_CHAPTERS * IKB_INDEX_ENTRY_SIZE);
+    CHECK((br.hdr.flags & IKB_FLAG_HAS_MISSING_CHAPTERS) != 0u);
+    CHECK(cio.header_reads == 1u && cio.meta_reads == 0u && cio.index_reads == 0u
+          && cio.chapter_reads == 0u && cio.other_reads == 0u);
+
+    counted_io_set_sections(&cio, &br.hdr);
+
+    /* 2. Metadata reads are counted separately and touch 0 index bytes */
+    uint32_t meta_mask = 0u;
+    CHECK(ikb_read_meta(&br, NULL, verify_fixture_meta_cb, &meta_mask) == IKB_OK);
+    CHECK(meta_mask == 3u);
+    CHECK(cio.meta_reads > 0u && cio.index_reads == 0u && cio.chapter_reads == 0u
+          && cio.header_reads == 1u && cio.other_reads == 0u);
+
+    /* 3. Sequential batched ikb_scan_index over 1,000 entries (32,000 B / 256 B = 125 reads) */
+    uint32_t hdr_before  = cio.header_reads;
+    uint32_t meta_before = cio.meta_reads;
+    uint32_t ch_before   = cio.chapter_reads;
+    counted_io_reset_index_seq(&cio, br.hdr.index_offset, true);
+
+    scan_collector_t collector;
+    memset(&collector, 0, sizeof(collector));
+    collector.staged    = staged;
+    collector.published = published;
+    collector.capacity  = IKB_TEST_1000_CHAPTERS;
+
+    CHECK(scan_and_publish(&br, &collector) == IKB_OK);
+
+    /* Exact read count and sequentiality assertions */
+    CHECK(cio.index_reads == 125u);
+    CHECK(cio.index_bytes_read == 32000ull);
+    CHECK(cio.index_seq_ok);
+    CHECK(cio.expected_next_index_off == br.hdr.index_offset + (uint64_t)br.hdr.index_size);
+    CHECK(cio.min_index_read_len == 256u && cio.max_index_read_len == 256u);
+    CHECK(cio.header_reads == hdr_before);
+    CHECK(cio.meta_reads == meta_before);
+    CHECK(cio.chapter_reads == ch_before);
+    CHECK(cio.other_reads == 0u);
+
+    /* Exact visitation order (0..999), field match, and missing-chapter placeholders */
+    CHECK(collector.order_ok);
+    CHECK(collector.callbacks_seen == IKB_TEST_1000_CHAPTERS);
+    CHECK(collector.published_valid && collector.published_count == IKB_TEST_1000_CHAPTERS);
+
+    uint32_t missing_cnt = 0u;
+    uint32_t present_cnt = 0u;
+    for (uint32_t i = 0u; i < IKB_TEST_1000_CHAPTERS; i++) {
+        bool expect_missing = ((i % 4u) == 1u);
+        CHECK(chapter_entry_equal(&collector.published[i], &expected[i]));
+        CHECK(ikb_chapter_entry_is_missing(&collector.published[i]) == expect_missing);
+        if (expect_missing) {
+            CHECK(collector.published[i].offset == 0ull && collector.published[i].size == 0u);
+            CHECK(collector.published[i].image_count == 0u && collector.published[i].flags == 0u
+                  && collector.published[i].meta_text_crc32 == 0u);
+            missing_cnt++;
+        } else {
+            CHECK(collector.published[i].offset >= br.hdr.index_offset + (uint64_t)br.hdr.index_size);
+            CHECK(collector.published[i].size >= IKC_HEADER_SIZE);
+            present_cnt++;
+        }
+    }
+    CHECK(missing_cnt == 250u && present_cnt == 750u);
+
+    /* 4. Chapter-open reads are counted separately from the 125-read index scan */
+    cio.track_index_seq = false;
+    uint32_t scan_index_reads = cio.index_reads;
+    ikc_reader_t ch_open;
+    CHECK(ikb_open_chapter(&br, 0u, &ch_open) == IKB_OK && ch_open.hdr.chapter_uid == expected[0].chapter_uid);
+    CHECK(ikb_open_chapter(&br, 400u, &ch_open) == IKB_OK && ch_open.hdr.image_count == 1u);
+    CHECK(ikb_open_chapter(&br, 999u, &ch_open) == IKB_OK && ch_open.hdr.chapter_uid == expected[999].chapter_uid);
+    CHECK(ikb_open_chapter(&br, 1u, &ch_open) == IKB_ERR_NOT_FOUND);
+    CHECK(cio.chapter_reads == 3u);
+    CHECK(cio.index_reads == scan_index_reads + 4u);
+    CHECK(cio.other_reads == 0u);
+
+    printf("    ikb_scan_index(1000 entries): index_reads=%u, index_bytes=%llu, missing=%u, present=%u "
+           "(separate header=%u, meta=%u, chapter_open=%u)\n",
+           scan_index_reads, (unsigned long long)cio.index_bytes_read,
+           missing_cnt, present_cnt, cio.header_reads, cio.meta_reads, cio.chapter_reads);
+
+    /* 5. Single-entry ikb_find_chapter_by_uid works independently on a freshly opened reader */
+    counted_io_t find_cio;
+    ikb_io_t find_io;
+    counted_io_init(&find_cio, &base_io, &find_io);
+
+    ikb_reader_t find_br;
+    CHECK(ikb_open(&find_br, &find_io, NULL) == IKB_OK);
+    counted_io_set_sections(&find_cio, &find_br.hdr);
+
+    uint32_t found_idx = UINT32_MAX;
+    ikb_chapter_entry_t found_ce;
+
+    /* First entry (batch 1) */
+    counted_io_reset_index_seq(&find_cio, find_br.hdr.index_offset, false);
+    CHECK(ikb_find_chapter_by_uid(&find_br, expected[0].chapter_uid, &found_idx, &found_ce) == IKB_OK);
+    CHECK(found_idx == 0u && chapter_entry_equal(&found_ce, &expected[0])
+          && !ikb_chapter_entry_is_missing(&found_ce));
+    CHECK(find_cio.index_reads == 1u);
+
+    /* Middle missing-chapter placeholder (index 501 -> batch 63) */
+    counted_io_reset_index_seq(&find_cio, find_br.hdr.index_offset, false);
+    CHECK(ikb_find_chapter_by_uid(&find_br, expected[501].chapter_uid, &found_idx, &found_ce) == IKB_OK);
+    CHECK(found_idx == 501u && chapter_entry_equal(&found_ce, &expected[501])
+          && ikb_chapter_entry_is_missing(&found_ce));
+    CHECK(find_cio.index_reads == 63u);
+
+    /* Last entry (index 999 -> batch 125) */
+    counted_io_reset_index_seq(&find_cio, find_br.hdr.index_offset, false);
+    CHECK(ikb_find_chapter_by_uid(&find_br, expected[999].chapter_uid, &found_idx, &found_ce) == IKB_OK);
+    CHECK(found_idx == 999u && chapter_entry_equal(&found_ce, &expected[999])
+          && !ikb_chapter_entry_is_missing(&found_ce));
+    CHECK(find_cio.index_reads == 125u);
+
+    /* Absent UID */
+    counted_io_reset_index_seq(&find_cio, find_br.hdr.index_offset, false);
+    CHECK(ikb_find_chapter_by_uid(&find_br, 0xDEAD0001u, &found_idx, &found_ce) == IKB_ERR_NOT_FOUND);
+    CHECK(find_cio.index_reads == 125u);
+
+    ikb_grow_io_free(&g_book);
+    free(published);
+    free(staged);
+    free(expected);
+}
+
+static void reseal_ikb_index_and_hdr_crc(uint8_t *buf, uint64_t idx_off, uint32_t idx_sz) {
+    put_u32_le(buf + 0x54u, ikb_crc32(buf + idx_off, (size_t)idx_sz));
+    reseal_ikb_hdr_crc(buf);
+}
+
+static void test_ikb_scan_index_fault_injection(void) {
+    ikb_chapter_entry_t *expected  = (ikb_chapter_entry_t *)calloc(IKB_TEST_1000_CHAPTERS, sizeof(*expected));
+    ikb_chapter_entry_t *staged    = (ikb_chapter_entry_t *)calloc(IKB_TEST_1000_CHAPTERS, sizeof(*staged));
+    ikb_chapter_entry_t *published = (ikb_chapter_entry_t *)calloc(IKB_TEST_1000_CHAPTERS, sizeof(*published));
+    CHECK(expected != NULL && staged != NULL && published != NULL);
+
+    ikb_grow_io_t g_book;
+    CHECK(build_thousand_chapter_book(&g_book, expected));
+
+    uint8_t *mut = (uint8_t *)malloc(g_book.size);
+    CHECK(mut != NULL);
+
+    uint64_t idx_off   = get_u64_le(g_book.data + 0x48u);
+    uint32_t idx_sz    = get_u32_le(g_book.data + 0x50u);
+    uint64_t file_size = get_u64_le(g_book.data + 0x10u);
+    CHECK(idx_sz == IKB_TEST_1000_CHAPTERS * IKB_INDEX_ENTRY_SIZE);
+
+    scan_collector_t col;
+    memset(&col, 0, sizeof(col));
+    col.staged    = staged;
+    col.published = published;
+    col.capacity  = IKB_TEST_1000_CHAPTERS;
+
+    ikb_mem_io_t mio;
+    ikb_io_t base_io, wrapped_io;
+    counted_io_t cio;
+    ikb_reader_t br;
+
+    /* 1a. Flip a byte in last entry (UID) without fixing index_crc32 -> IKB_ERR_CRC.
+     * All 1,000 callbacks fire before final CRC check, then provisional staging is discarded. */
+    memcpy(mut, g_book.data, g_book.size);
+    mut[idx_off + 999u * IKB_INDEX_ENTRY_SIZE + 0x0Cu] ^= 0x01u;
+    ikb_mem_io_init_ro(&mio, mut, g_book.size, &base_io);
+    counted_io_init(&cio, &base_io, &wrapped_io);
+    CHECK(ikb_open(&br, &wrapped_io, NULL) == IKB_OK);
+    counted_io_set_sections(&cio, &br.hdr);
+    col.published_valid = false;
+    col.published_count = 0u;
+    CHECK(scan_and_publish(&br, &col) == IKB_ERR_CRC);
+    CHECK(cio.index_reads == 125u);
+    CHECK(col.callbacks_seen == 1000u);
+    CHECK(col.staged_count == 0u && !col.published_valid && col.published_count == 0u);
+
+    /* 1b. Flip offset bit in entry #500 without fixing index_crc32 (breaks both format & CRC)
+     * -> IKB_ERR_CRC MUST take precedence over IKB_ERR_FORMAT. */
+    memcpy(mut, g_book.data, g_book.size);
+    mut[idx_off + 500u * IKB_INDEX_ENTRY_SIZE + 0x00u] ^= 0x01u;
+    ikb_mem_io_init_ro(&mio, mut, g_book.size, &base_io);
+    counted_io_init(&cio, &base_io, &wrapped_io);
+    CHECK(ikb_open(&br, &wrapped_io, NULL) == IKB_OK);
+    counted_io_set_sections(&cio, &br.hdr);
+    CHECK(scan_and_publish(&br, &col) == IKB_ERR_CRC);
+    CHECK(cio.index_reads == 125u);
+    CHECK(col.callbacks_seen == 500u);
+    CHECK(col.staged_count == 0u && !col.published_valid && col.published_count == 0u);
+
+    /* 1c. Corrupt hdr.index_crc32 directly (with resealed header CRC) -> IKB_ERR_CRC. */
+    memcpy(mut, g_book.data, g_book.size);
+    mut[0x54u] ^= 0xFFu;
+    reseal_ikb_hdr_crc(mut);
+    ikb_mem_io_init_ro(&mio, mut, g_book.size, &base_io);
+    counted_io_init(&cio, &base_io, &wrapped_io);
+    CHECK(ikb_open(&br, &wrapped_io, NULL) == IKB_OK);
+    counted_io_set_sections(&cio, &br.hdr);
+    CHECK(scan_and_publish(&br, &col) == IKB_ERR_CRC);
+    CHECK(cio.index_reads == 125u);
+    CHECK(col.callbacks_seen == 1000u);
+    CHECK(col.staged_count == 0u && !col.published_valid && col.published_count == 0u);
+
+    /* 2a. Valid CRC32, illegal entry: half-missing (offset == 0, size != 0) on missing entry #501 */
+    memcpy(mut, g_book.data, g_book.size);
+    put_u32_le(mut + idx_off + 501u * IKB_INDEX_ENTRY_SIZE + 0x08u, 64u);
+    reseal_ikb_index_and_hdr_crc(mut, idx_off, idx_sz);
+    ikb_mem_io_init_ro(&mio, mut, g_book.size, &base_io);
+    counted_io_init(&cio, &base_io, &wrapped_io);
+    CHECK(ikb_open(&br, &wrapped_io, NULL) == IKB_OK);
+    counted_io_set_sections(&cio, &br.hdr);
+    CHECK(scan_and_publish(&br, &col) == IKB_ERR_FORMAT);
+    CHECK(cio.index_reads == 125u);
+    CHECK(col.callbacks_seen == 501u);
+    CHECK(col.staged_count == 0u && !col.published_valid && col.published_count == 0u);
+
+    /* 2b. Valid CRC32, illegal entry: non-zero flags on missing placeholder #501 */
+    memcpy(mut, g_book.data, g_book.size);
+    put_u16_le(mut + idx_off + 501u * IKB_INDEX_ENTRY_SIZE + 0x1Au, IKC_FLAG_TEXT_VERBATIM);
+    reseal_ikb_index_and_hdr_crc(mut, idx_off, idx_sz);
+    ikb_mem_io_init_ro(&mio, mut, g_book.size, &base_io);
+    counted_io_init(&cio, &base_io, &wrapped_io);
+    CHECK(ikb_open(&br, &wrapped_io, NULL) == IKB_OK);
+    counted_io_set_sections(&cio, &br.hdr);
+    CHECK(scan_and_publish(&br, &col) == IKB_ERR_FORMAT);
+    CHECK(cio.index_reads == 125u);
+    CHECK(col.callbacks_seen == 501u);
+    CHECK(col.staged_count == 0u && !col.published_valid && col.published_count == 0u);
+
+    /* 2c. Valid CRC32, illegal entry: IKC_FLAG_HAS_IMAGES set on image_count == 0 entry #500 */
+    memcpy(mut, g_book.data, g_book.size);
+    put_u16_le(mut + idx_off + 500u * IKB_INDEX_ENTRY_SIZE + 0x1Au, IKC_FLAG_HAS_IMAGES);
+    reseal_ikb_index_and_hdr_crc(mut, idx_off, idx_sz);
+    ikb_mem_io_init_ro(&mio, mut, g_book.size, &base_io);
+    counted_io_init(&cio, &base_io, &wrapped_io);
+    CHECK(ikb_open(&br, &wrapped_io, NULL) == IKB_OK);
+    counted_io_set_sections(&cio, &br.hdr);
+    CHECK(scan_and_publish(&br, &col) == IKB_ERR_FORMAT);
+    CHECK(cio.index_reads == 125u);
+    CHECK(col.callbacks_seen == 500u);
+    CHECK(col.staged_count == 0u && !col.published_valid && col.published_count == 0u);
+
+    /* 2d. Valid CRC32, illegal entry: out-of-bounds slice on entry #600 (offset + size > file_size) */
+    memcpy(mut, g_book.data, g_book.size);
+    put_u64_le(mut + idx_off + 600u * IKB_INDEX_ENTRY_SIZE + 0x00u, file_size - 32ull);
+    reseal_ikb_index_and_hdr_crc(mut, idx_off, idx_sz);
+    ikb_mem_io_init_ro(&mio, mut, g_book.size, &base_io);
+    counted_io_init(&cio, &base_io, &wrapped_io);
+    CHECK(ikb_open(&br, &wrapped_io, NULL) == IKB_OK);
+    counted_io_set_sections(&cio, &br.hdr);
+    CHECK(scan_and_publish(&br, &col) == IKB_ERR_FORMAT);
+    CHECK(cio.index_reads == 125u);
+    CHECK(col.callbacks_seen == 600u);
+    CHECK(col.staged_count == 0u && !col.published_valid && col.published_count == 0u);
+
+    /* 2e. Valid CRC32, illegal entry: overlapping slice on entry #604 (offset < prev_end) */
+    memcpy(mut, g_book.data, g_book.size);
+    put_u64_le(mut + idx_off + 604u * IKB_INDEX_ENTRY_SIZE + 0x00u, expected[600].offset);
+    reseal_ikb_index_and_hdr_crc(mut, idx_off, idx_sz);
+    ikb_mem_io_init_ro(&mio, mut, g_book.size, &base_io);
+    counted_io_init(&cio, &base_io, &wrapped_io);
+    CHECK(ikb_open(&br, &wrapped_io, NULL) == IKB_OK);
+    counted_io_set_sections(&cio, &br.hdr);
+    CHECK(scan_and_publish(&br, &col) == IKB_ERR_FORMAT);
+    CHECK(cio.index_reads == 125u);
+    CHECK(col.callbacks_seen == 604u);
+    CHECK(col.staged_count == 0u && !col.published_valid && col.published_count == 0u);
+
+    /* 2f. Valid CRC32, header IKB_FLAG_HAS_MISSING_CHAPTERS cleared despite missing entries */
+    memcpy(mut, g_book.data, g_book.size);
+    uint16_t hdr_flags = (uint16_t)(mut[0x06u] | ((uint16_t)mut[0x07u] << 8));
+    put_u16_le(mut + 0x06u, (uint16_t)(hdr_flags & ~IKB_FLAG_HAS_MISSING_CHAPTERS));
+    reseal_ikb_hdr_crc(mut);
+    ikb_mem_io_init_ro(&mio, mut, g_book.size, &base_io);
+    counted_io_init(&cio, &base_io, &wrapped_io);
+    CHECK(ikb_open(&br, &wrapped_io, NULL) == IKB_OK);
+    counted_io_set_sections(&cio, &br.hdr);
+    CHECK(scan_and_publish(&br, &col) == IKB_ERR_FORMAT);
+    CHECK(cio.index_reads == 125u);
+    CHECK(col.callbacks_seen == 1u);
+    CHECK(col.staged_count == 0u && !col.published_valid && col.published_count == 0u);
+
+    /* 3. Underlying read_at I/O failure partway through scan (batch #40 -> IKB_ERR_IO) */
+    ikb_mem_io_init_ro(&mio, g_book.data, g_book.size, &base_io);
+    counted_io_init(&cio, &base_io, &wrapped_io);
+    CHECK(ikb_open(&br, &wrapped_io, NULL) == IKB_OK);
+    counted_io_set_sections(&cio, &br.hdr);
+    cio.fail_on_index_read = 40u;
+    cio.fail_err           = IKB_ERR_IO;
+    CHECK(scan_and_publish(&br, &col) == IKB_ERR_IO);
+    CHECK(cio.index_reads == 40u);
+    CHECK(col.callbacks_seen == 39u * 8u);
+    CHECK(col.staged_count == 0u && !col.published_valid && col.published_count == 0u);
+
+    /* 4. Confirm previously published valid results survive a subsequent failed rescan */
+    cio.fail_on_index_read = 0u;
+    counted_io_reset_index_seq(&cio, br.hdr.index_offset, true);
+    CHECK(scan_and_publish(&br, &col) == IKB_OK);
+    CHECK(col.published_valid && col.published_count == IKB_TEST_1000_CHAPTERS);
+
+    cio.fail_on_index_read = 40u;
+    cio.fail_err           = IKB_ERR_IO;
+    counted_io_reset_index_seq(&cio, br.hdr.index_offset, false);
+    CHECK(scan_and_publish(&br, &col) == IKB_ERR_IO);
+    CHECK(col.staged_count == 0u);
+    CHECK(col.published_valid && col.published_count == IKB_TEST_1000_CHAPTERS);
+    CHECK(chapter_entry_equal(&col.published[0], &expected[0]));
+    CHECK(chapter_entry_equal(&col.published[501], &expected[501]));
+    CHECK(chapter_entry_equal(&col.published[999], &expected[999]));
+
+    free(mut);
+    ikb_grow_io_free(&g_book);
+    free(published);
+    free(staged);
+    free(expected);
+}
+
 int main(void) {
     printf("Running test_format\n");
 
@@ -1375,6 +2024,8 @@ int main(void) {
     RUN_TEST(test_ikb_streaming_truncation_cover_and_missing);
     RUN_TEST(test_cli_zero_transcode_and_recovery);
     RUN_TEST(test_negative_and_tamper_cases);
+    RUN_TEST(test_ikb_scan_index_1000_entries_and_uid_lookup);
+    RUN_TEST(test_ikb_scan_index_fault_injection);
 
     printf("test_format summary: %d/%d passed\n", g_tests_run - g_tests_failed, g_tests_run);
     return (g_tests_failed == 0) ? 0 : 1;
