@@ -76,3 +76,9 @@ ctest --test-dir build-asan --output-on-failure
 - **`epub2ikb`**：`./build/epub2ikb book.epub -o book.ikb --image-width 640 --image-fmt i4`（支持 `--dither none|bayer|fs`、`--no-images`）
 - **`ikb-inspect`**：`./build/ikb-inspect book.ikb --verify [--extract ./out_dir]`
 - **`ikb-merge`**：`./build/ikb-merge --split book.ikb --out-dir ./chs` / `./build/ikb-merge --pack --out merged.ikb --chapter a.ikc ...`
+
+---
+
+## 许可证
+
+本仓库以 [MIT 许可证](LICENSE) 发布。`third_party/` 中的代码沿用各自文件里的许可证。
