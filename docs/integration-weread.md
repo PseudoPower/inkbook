@@ -300,7 +300,7 @@ WeRead 服务端通过 `POST /book/read` 同步章内阅读位置，`chapter_off
 
 评论缓存使用 [`.ikt` 格式](companion-formats.md#8-评论缓存-iktkind-3)，由“微信读书”应用下载，v1 只读。`.ikt` 与 `<uid>.ikc` 同目录、同主名，TXT 格式书为 `<uid>t.ikt`。章节并入 `book.ikb` 后，`.ikt` 仍留在原处。删除书籍缓存时一并删除。
 
-> **尚未验证**　接口和 `range` 的含义来自第三方资料（[接口说明](https://github.com/zhaohongxuan/obsidian-weread-plugin/blob/HEAD/docs/weread-agent-api.md)、[端点清单](https://github.com/teng-lin/weread-omni/blob/HEAD/docs/endpoints.md)、[range 说明](https://github.com/huangtingrun/Koreader-weidu/blob/HEAD/weread.koplugin/docs/weread-annotations-flow.md)）。`libweread` 目前没有这三个接口。
+> **已用真实账号核对（2027-01-02，一本 EPUB 格式书）**　三个接口都能用，结果见 §9.3。最初的字段说明来自第三方资料（[接口说明](https://github.com/zhaohongxuan/obsidian-weread-plugin/blob/HEAD/docs/weread-agent-api.md)、[端点清单](https://github.com/teng-lin/weread-omni/blob/HEAD/docs/endpoints.md)、[range 说明](https://github.com/huangtingrun/Koreader-weidu/blob/HEAD/weread.koplugin/docs/weread-annotations-flow.md)）。
 
 ### 9.1 按需下载
 
@@ -326,7 +326,8 @@ WeRead 服务端通过 `POST /book/read` 同步章内阅读位置，`chapter_off
 
 用一章真实的 EPUB 格式书和一章 TXT 格式书确认：
 
-- [ ] `libweread` 现有的登录凭证可以调用这三个接口。
-- [ ] `range` 的计数口径，包括 BOM、补充平面字符、`\r\n`，以及 TXT 格式书的基准文本。
-- [ ] `/review/single` 中回复的字段名和翻页方式。
+- [x] `libweread` 现有的登录凭证可以调用这三个接口。
+- [x] EPUB 格式书的 `range`：抽查一章的 6 处划线，换算出的位置与引文吻合。每条想法有自己的 `range`，可能比所在划线长或短几个字，只有两者相同时才能用它的引文核对划线。
+- [ ] `range` 计数的其余口径：BOM、补充平面字符、`\r\n`，以及 TXT 格式书的基准文本。
+- [x] `/review/single` 的回复在顶层 `comments`，总数在 `commentsCount`。`commentsDirection=0` 从旧到新，`1` 从新到旧；`commentsMaxIdx` 是回复的序号。响应不说明是否还有下一页，要用已取条数和总数判断。
 - [ ] 连续请求是否触发限流，以及需要的间隔。
