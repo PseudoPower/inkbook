@@ -70,6 +70,14 @@ ctest --test-dir build-asan --output-on-failure
 
 ---
 
+## 文档
+
+- [主规范](docs/design.md)：`.ikc` 与 `.ikb`
+- [伴随文件格式](docs/companion-formats.md)：阅读进度、划线笔记、评论缓存、字典与生词注释
+- [微信读书集成指南](docs/integration-weread.md)
+
+---
+
 ## CLI 工具速查
 
 - **`txt2ikb`**：`./build/txt2ikb novel.txt -o novel.ikb --title "书名" --author "作者"`（支持 `--encoding auto|utf8|gb18030|gbk|utf16le|utf16be`、`--max-chapter-bytes`、`--raw-text`）

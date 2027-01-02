@@ -26,6 +26,7 @@
 | D2 | `.wrz → .ikc` 展开代码放在哪里 | `libweread` 内的可选模块 `src/ikc/wr_ikc.c` 由 `WR_WITH_IKB` 控制（CMake 和 Kconfig）。开启后依赖 `libikb`，关闭时保留原有行为 | 放在 `eink-firmware` 侧做适配层，libweread 完全不感知 inkbook |
 | D3 | 合并出的 `book.ikb` 可以导出到哪里 | **加密书只留在账号缓存目录**（`books/<book_dir>/v<version>/book.ikb`）；只有未加密章节（`.wrz` 无 `encryptKey`）组成的书和用户自传书（`CB_*`）允许导出到用户可见目录 | 不限制导出（版权与服务条款风险较高） |
 | D4 | 谁实现 `rd_source_weread` | 按**方案 B**，由 `weread-app` 将 `libweread` 的章节数据适配为 `ibreader` 的 `rd_source_t` | 让 `libweread` 依赖 `ibreader`，或在 SDK 仓库内另建适配库 |
+| D5 | 微信读书与本地阅读是否合为一个应用 | **两个独立应用，共用阅读内核**（2027-01-02）。分工见[伴随文件格式 §11](companion-formats.md#11-应用分工) | 在“阅读”里直接接入微信读书：登录、联网或接口故障会影响本地阅读 |
 
 ### 依赖边界（D4）
 
@@ -292,3 +293,40 @@ WeRead 服务端通过 `POST /book/read` 同步章内阅读位置，`chapter_off
 - `main/infra/image/image_decode.h` 与 `progressive_jpeg.cc`：现有 `DecodeImageToL8(blob, blob_len, max_w, max_h, ...)` 已支持渐进式 JPEG 与降采样；
 - `main/ui/apps/weread/weread_screen.cc`：`PreRenderWorker` 后台预渲染与 `WeReadPerf` 性能埋点可直接复用；
 - `docs/weread-470.md`：内置 `25px`/`30px` 点阵字库、SD 卡 `fonts/*.ef` 与 `fonts_ttf/*.ttf` 均已就绪。
+
+---
+
+## 9. 评论下载与位置换算
+
+评论缓存使用 [`.ikt` 格式](companion-formats.md#8-评论缓存-iktkind-3)，由“微信读书”应用下载，v1 只读。`.ikt` 与 `<uid>.ikc` 同目录、同主名，TXT 格式书为 `<uid>t.ikt`。章节并入 `book.ikb` 后，`.ikt` 仍留在原处。删除书籍缓存时一并删除。
+
+> **尚未验证**　接口和 `range` 的含义来自第三方资料（[接口说明](https://github.com/zhaohongxuan/obsidian-weread-plugin/blob/HEAD/docs/weread-agent-api.md)、[端点清单](https://github.com/teng-lin/weread-omni/blob/HEAD/docs/endpoints.md)、[range 说明](https://github.com/huangtingrun/Koreader-weidu/blob/HEAD/weread.koplugin/docs/weread-annotations-flow.md)）。`libweread` 目前没有这三个接口。
+
+### 9.1 按需下载
+
+| 时机 | 接口 | 写入 |
+|---|---|---|
+| 进入一章 | `/book/underlines`，整章一次 | 章节记录和划线处。跳过人数为 `0` 的条目 |
+| 点开划线处 | `/book/readreviews`，每个 `range` 每次最多 20 条 | 想法 |
+| 点开一条想法 | `/review/single` | 回复 |
+
+书籍标识取 `weread:<bookId>:<version>`，不含账号，因此同一设备上的账号共用该书的划线笔记。划线笔记写入 `cartos/user/`，v1 不与微信读书云端同步。
+
+### 9.2 `range` 换算
+
+`range`（如 `389-528`）计的是**章节原始 HTML 的 Unicode 字符数，包含标签，从 0 开始，不含开头的 BOM**。它不同于 `.ikc` 的 UTF-8 偏移，也不同于 §4 云端进度的 UTF-16 偏移，**禁止**直接套用。
+
+1. 将该章所有 `range` 的端点排序，顺序解开保留的 `.wrz`（D1）。用与 §2.3 相同的映射走一遍 HTML，把各端点换成 `Text` 的 UTF-8 偏移。
+2. 端点落在标签或字符实体内部时，起点后移、终点前移到最近的正文字符。范围内没有正文时，`place` 写 `0`。
+3. 成功的写 `place = 1`，并保留原始 `range`，供请求想法时使用。
+4. 下载想法后，用引用的原文核对。一致则写 `place = 2`；不一致则在本章查找，唯一命中时改正，否则写 `0`。引用的原文可能被服务器截短或拼接，比较时忽略空白，并允许只匹配开头。
+5. 没有 `.wrz` 的旧章节不显示评论，重新下载该章后再换算。
+
+### 9.3 实现前的核对
+
+用一章真实的 EPUB 格式书和一章 TXT 格式书确认：
+
+- [ ] `libweread` 现有的登录凭证可以调用这三个接口。
+- [ ] `range` 的计数口径，包括 BOM、补充平面字符、`\r\n`，以及 TXT 格式书的基准文本。
+- [ ] `/review/single` 中回复的字段名和翻页方式。
+- [ ] 连续请求是否触发限流，以及需要的间隔。
