@@ -83,6 +83,7 @@ ctest --test-dir build-asan --output-on-failure
 - **`txt2ikb`**：`./build/txt2ikb novel.txt -o novel.ikb --title "书名" --author "作者"`（支持 `--encoding auto|utf8|gb18030|gbk|utf16le|utf16be`、`--max-chapter-bytes`、`--raw-text`）
 - **`epub2ikb`**：`./build/epub2ikb book.epub -o book.ikb --image-width 640 --image-fmt i4`（支持 `--dither none|bayer|fs`、`--no-images`）
 - **`ikb-inspect`**：`./build/ikb-inspect book.ikb --verify [--extract ./out_dir]`
+- **`ecdict2ikd`**：`./build/ecdict2ikd ecdict.csv en-zh.ikd`，把 [ECDICT](https://github.com/skywind3000/ECDICT) 的 CSV 做成阅读器用的字典，格式见[伴随文件规范](docs/companion-formats.md)第 9 节。做好的文件放进存储卡的 `cartos/dict/`
 - **`ikb-merge`**：`./build/ikb-merge --split book.ikb --out-dir ./chs` / `./build/ikb-merge --pack --out merged.ikb --chapter a.ikc ...`
 
 ---
