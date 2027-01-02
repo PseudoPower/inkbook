@@ -114,6 +114,7 @@ int main(int argc, char **argv)
             const uint8_t *v = raw + at + 4u;
             const uint32_t n = u16(raw + at + 2u);
             if (u16(raw + at) == 1u) march = is(v, n, "march");
+            if (u16(raw + at) == 3u && entries == 0u) CHECK(is(v, n, "ə'stɔniʃ"));
             if (u16(raw + at) == 2u && march) CHECK(is(v, n, "March"));
             if (u16(raw + at) == 4u && march && marches == 1u) CHECK(is(v, n, "n. 行军, 进行曲\nvi. 进军"));
         }

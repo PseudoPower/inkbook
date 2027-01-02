@@ -442,10 +442,33 @@ static void put_text(buf_t *b, uint32_t tag, const char *s, size_t n)
     put(b, s, n);
 }
 
+/* ECDICT writes some sounds with Cyrillic letters, others with signs that fonts
+ * for Chinese lack. In place: nothing gets longer. */
+static void plain_sounds(char *s)
+{
+    static const struct { const char *from, *to; } c[] = {
+        {"ә", "ə"}, {"є", "ɛ"}, {"ɒ", "ɔ"}, {"ɪ", "i"}, {"ʊ", "u"}, {"ˈ", "'"}, {"ˌ", ","}, {"ː", ":"}
+    };
+    char *to = s;
+    while (*s != '\0') {
+        size_t i = 0u;
+        while (i < sizeof(c) / sizeof(c[0]) && strncmp(s, c[i].from, strlen(c[i].from)) != 0) ++i;
+        if (i == sizeof(c) / sizeof(c[0])) {
+            *to++ = *s++;
+            continue;
+        }
+        s += strlen(c[i].from);
+        memcpy(to, c[i].to, strlen(c[i].to));
+        to += strlen(c[i].to);
+    }
+    *to = '\0';
+}
+
 static void put_entry(buf_t *b, const row_t *r)
 {
     buf_t e = {0};
     const char *word = r->field[C_WORD];
+    plain_sounds(r->field[C_PHONETIC]);
     put_text(&e, 1u, r->word, strlen(r->word));
     if (strcmp(word, r->word) != 0) put_text(&e, 2u, word, strlen(word));
     for (uint32_t i = 0u; i < 3u; ++i) {
